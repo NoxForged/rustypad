@@ -8,7 +8,7 @@
 
 <p align="center">by Nox Forged</p>
 
-![A MacBook with an iPad mini standing at its right side, drawn to real size. A terminal window is dragged from the Mac's screen onto the iPad, where it fills the iPad's tall portrait screen.](docs/demo.gif)
+![A MacBook Neo with an iPad mini standing at its right side, drawn to real size and labelled. A terminal window is dragged from the Mac's screen onto the iPad, where it fills the iPad's tall portrait screen.](docs/demo.gif)
 
 Use an iPad as a second screen for your Mac, in portrait or landscape, over your own Wi-Fi. RustyPad adds a
 real extra display to macOS and streams it to Safari on the iPad. There's nothing to install on the iPad, and no
