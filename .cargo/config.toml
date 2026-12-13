@@ -1,0 +1,4 @@
+# The Swift library path for linking is found by build.rs (xcrun), so this works with
+# either the Command Line Tools or Xcode.app.
+[env]
+MACOSX_DEPLOYMENT_TARGET = "14.0"

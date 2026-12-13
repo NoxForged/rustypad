@@ -1,0 +1,557 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="RustyPad">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<title>RustyPad</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  video { position: fixed; left: 0; right: 0; bottom: 0; top: var(--top, 0px); width: 100vw;
+          height: calc(var(--vh, 100vh) - var(--top, 0px)); object-fit: contain; background: #000; }
+  /* The Mac screen's orientation differs from the iPad's (Orientation setting): turn it a quarter. */
+  html.rot video { left: 50%; right: auto; bottom: auto; top: calc(var(--top, 0px) + (var(--vh, 100vh) - var(--top, 0px)) / 2);
+                   width: calc(var(--vh, 100vh) - var(--top, 0px)); height: 100vw; transform: translate(-50%, -50%) rotate(90deg); }
+  html, body, video { touch-action: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+  #safe { position: fixed; top: 0; height: env(safe-area-inset-top, 0px); width: 0; visibility: hidden; }
+  #status { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%);
+            font: 600 18px -apple-system, system-ui, sans-serif; color: #f2f2f2;
+            background: rgba(40, 40, 40, .85); padding: 14px 22px; border-radius: 12px; text-align: center;
+            white-space: pre-line; max-width: 80vw; }
+  #status[hidden] { display: none; }
+  button { font: inherit; color: #fff; background: #C8102E; border: 0; border-radius: 10px; padding: 10px 20px; margin-top: 10px; }
+  /* Safari only: a strip above the picture saying how to get full screen. */
+  #home { position: fixed; z-index: 2; left: 0; right: 0; top: 0; display: flex; align-items: center; gap: 10px;
+          padding: 6px 6px 6px 12px; background: #1c1c1e; color: #f2f2f2; box-sizing: border-box;
+          font: 500 15px -apple-system, system-ui, sans-serif; border-bottom: 1px solid #333; }
+  #home[hidden] { display: none; }
+  #home img { width: 28px; height: 28px; border-radius: 7px; flex: none; }
+  #home span { flex: 1; min-width: 0; }
+  #home button { margin: 0; padding: 0; width: 44px; height: 44px; background: none; color: #aaa;
+                 font-size: 24px; line-height: 44px; flex: none; }
+</style>
+</head>
+<body>
+<div id="safe"></div>
+<div id="home" hidden><img src="/apple-touch-icon.png" alt=""><span><b>Add to Home Screen</b> for full screen: Share → Add to Home Screen</span><button id="homeClose" aria-label="Close">×</button></div>
+<video id="v" autoplay muted playsinline disablepictureinpicture></video>
+<div id="status" role="status" aria-live="polite">Connecting…</div>
+<script>
+"use strict";
+const v = document.getElementById("v");
+const statusEl = document.getElementById("status");
+const PAGE_BUILD = "__RP_BUILD__";
+// This iPad's random id, kept across reloads and reopening the home-screen app: when it
+// connects again, the Mac ends its old connection first and hands it the screen (one at a time).
+// It also rides in the address (#…&p=), so a home-screen icon saved from Safari (which gets
+// its own storage) keeps the same id as the Safari page it came from.
+const PAGE_ID = (() => {
+  const fromLink = new URLSearchParams(location.hash.slice(1)).get("p");
+  let id = "";
+  if (fromLink && /^[0-9a-f]{32}$/.test(fromLink)) id = fromLink;
+  if (!id) {
+    try {
+      const saved = localStorage.getItem("rustypad-page");
+      if (saved && /^[0-9a-f]{32}$/.test(saved)) id = saved;
+    } catch (e) {}
+  }
+  if (!id) id = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
+  try { localStorage.setItem("rustypad-page", id); } catch (e) {}
+  return id;
+})();
+// The key arrives in the address fragment (#k=…), which the browser never sends to the Mac.
+// Older links and home-screen icons carry it as ?k=…; both are read.
+// The page never sends the key either: it only signs with it (see connectOnce).
+const fromUrl = new URLSearchParams(location.hash.slice(1)).get("k") || new URLSearchParams(location.search).get("k");
+let key = fromUrl || localStorage.getItem("rustypad-key") || "";
+if (fromUrl) localStorage.setItem("rustypad-key", key);
+// Keep the key in the fragment only, so Share → Add to Home Screen saves a paired icon
+// (a home-screen icon does not share Safari's storage) and reloads never send it.
+if (key) history.replaceState(null, "", "/#k=" + encodeURIComponent(key) + "&p=" + PAGE_ID);
+
+// crypto.subtle does not exist on an http:// page, so SHA-256 and HMAC-SHA256 are written out here.
+// >>> BEGIN SHA-256 / HMAC-SHA256 — keep identical to the copy in tests/hmac_vectors.mjs >>>
+const SHA_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2]);
+// Uint8Array → Uint8Array(32).
+function sha256(bytes) {
+  const n = bytes.length;
+  const padded = new Uint8Array(((n + 9 + 63) >> 6) << 6);
+  padded.set(bytes);
+  padded[n] = 0x80;
+  const dv = new DataView(padded.buffer);
+  dv.setUint32(padded.length - 8, Math.floor(n / 0x20000000)); // length in bits, high word
+  dv.setUint32(padded.length - 4, (n << 3) >>> 0);             // and low word
+  const h = new Uint32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]);
+  const w = new Uint32Array(64);
+  for (let off = 0; off < padded.length; off += 64) {
+    for (let i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4);
+    for (let i = 16; i < 64; i++) {
+      const x = w[i - 15], y = w[i - 2];
+      const s0 = ((x >>> 7) | (x << 25)) ^ ((x >>> 18) | (x << 14)) ^ (x >>> 3);
+      const s1 = ((y >>> 17) | (y << 15)) ^ ((y >>> 19) | (y << 13)) ^ (y >>> 10);
+      w[i] = w[i - 16] + s0 + w[i - 7] + s1; // a Uint32Array keeps the low 32 bits
+    }
+    let a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (hh + S1 + ch + SHA_K[i] + w[i]) | 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) | 0;
+      hh = g; g = f; f = e; e = (d + t1) | 0; d = c; c = b; b = a; a = (t1 + t2) | 0;
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+  }
+  const out = new Uint8Array(32);
+  const odv = new DataView(out.buffer);
+  for (let i = 0; i < 8; i++) odv.setUint32(i * 4, h[i]);
+  return out;
+}
+// Uint8Array key, Uint8Array message → Uint8Array(32).
+function hmacSha256(key, msg) {
+  if (key.length > 64) key = sha256(key);
+  const inner = new Uint8Array(64 + msg.length), outer = new Uint8Array(64 + 32);
+  for (let i = 0; i < 64; i++) {
+    const k = i < key.length ? key[i] : 0;
+    inner[i] = k ^ 0x36;
+    outer[i] = k ^ 0x5c;
+  }
+  inner.set(msg, 64);
+  outer.set(sha256(inner), 64);
+  return sha256(outer);
+}
+function toHex(bytes) {
+  let s = "";
+  for (let i = 0; i < bytes.length; i++) s += (bytes[i] < 16 ? "0" : "") + bytes[i].toString(16);
+  return s;
+}
+function utf8Bytes(str) { return new TextEncoder().encode(str); }
+function concatBytes(parts) {
+  let n = 0;
+  for (const p of parts) n += p.length;
+  const out = new Uint8Array(n);
+  let at = 0;
+  for (const p of parts) { out.set(p, at); at += p.length; }
+  return out;
+}
+// <<< END SHA-256 / HMAC-SHA256 <<<
+
+let pc = null, dc = null, retryTimer = null, connecting = false;
+// Sent with /stats instead of the key: comes with each answer, covered by its MAC.
+let statsToken = "";
+// The last offer got a 403. The saved key is kept: a 403 proves nothing about who sent it.
+let keyRejected = false;
+// In a row: the Mac no longer had this page's nonce (expired, or pushed out by others).
+let staleNonces = 0;
+// When the Mac first said another screen is showing (423), in this run of tries; 0 = not busy.
+let busySince = 0;
+// RustyPad shows one screen at a time. A short 423 is usually a moment's overlap (another
+// connection the Mac hasn't seen end yet), so the page keeps saying "Connecting…" this long
+// before it tells the user about the other screen.
+const BUSY_QUIET_MS = 10000;
+// "Another screen" can also be another RustyPad window or icon on this same iPad (an icon saved
+// before ids rode in the address has its own id), so the message says so.
+const BUSY_MSG = "RustyPad is open on another screen right now: another iPad, or another RustyPad window or icon on this one.\nClose it there to show it here.\n\nTwo screens are coming soon.";
+// The Mac said ("r") that another window or iPad with this page's id took the screen: this
+// page stays put until the user asks for it back (no taking it straight back, in a loop).
+let movedAway = false;
+const MOVED_MSG = "RustyPad moved to another window or iPad.\n\nTwo screens are coming soon.";
+const REJECTED_MSG = "Pairing key rejected, scan the QR code again.\nOn your Mac: RustyPad menu-bar icon → Pair a New iPad.";
+
+// The Mac sizes its virtual screen to exactly what this page can show, so there are no bars.
+// iPadOS keeps its status bar (time, battery) over full-screen pages, so the Mac
+// screen starts just below it instead of hiding the Mac menu bar underneath.
+// shortcut: 24 pt is the iPad status bar height when Safari reports no safe area; measure per model if it differs.
+const STATUS_BAR_PT = 24;
+function topInset() {
+  const safe = document.getElementById("safe").getBoundingClientRect().height;
+  if (safe > 0) return Math.round(safe);
+  // The page reaches the top of the physical screen (full screen or home-screen app):
+  // the status bar is drawn over it.
+  // screen.width/height may stay portrait on rotation, so compare with the side that
+  // matches the current orientation.
+  const screenTall = window.innerWidth > window.innerHeight
+    ? Math.min(screen.width, screen.height) : Math.max(screen.width, screen.height);
+  const coversScreen = window.innerHeight >= screenTall - 2;
+  const fs = !!(document.fullscreenElement || document.webkitFullscreenElement);
+  return (coversScreen || fs || window.navigator.standalone === true) ? STATUS_BAR_PT : 0;
+}
+// The strip sits below the status bar, and the picture below the strip; the Mac is
+// asked for the smaller size while it shows.
+const homeEl = document.getElementById("home");
+if (window.navigator.standalone === false) homeEl.hidden = false;
+document.getElementById("homeClose").onclick = ev => {
+  ev.stopPropagation();
+  homeEl.hidden = true;
+  sizeMaybeChanged();
+};
+let curTop = 0;
+// Home-screen app: iPadOS makes the page 32 pt (the status bar) shorter than the screen and clips
+// anything pinned below that, which left a black band at the bottom. Making the page as tall as
+// the screen grows the visible page to the full screen (innerHeight 1101 -> 1133 on an iPad mini).
+// innerHeight catches up only after the next layout, so the height used here is the screen's.
+// Only when the app covers the screen: in a smaller window (Stage Manager, Split View) the
+// page keeps its own height.
+function fillScreen() {
+  const html = document.documentElement;
+  if (window.navigator.standalone !== true) return 0;
+  const short = Math.min(screen.width, screen.height), long = Math.max(screen.width, screen.height);
+  // Measure the page at its own height first (reading innerHeight lays it out again), so a
+  // height set before a rotation can't fool the check.
+  html.style.height = document.body.style.height = "";
+  const landscape = window.innerWidth > short + 2;
+  const wantW = landscape ? long : short, wantH = landscape ? short : long;
+  // Full screen, the page is wantH tall less the status bar (32 pt on an iPad mini).
+  if (Math.abs(window.innerWidth - wantW) > 2 || window.innerHeight < wantH - 40) return 0;
+  html.style.height = document.body.style.height = wantH + "px";
+  return wantH;
+}
+fillScreen();
+function viewportSize() {
+  const pageH = fillScreen() || window.innerHeight;
+  const base = topInset();
+  homeEl.style.top = base + "px";
+  const top = base + (homeEl.hidden ? 0 : Math.round(homeEl.getBoundingClientRect().height));
+  curTop = top;
+  document.documentElement.style.setProperty("--top", top + "px");
+  document.documentElement.style.setProperty("--vh", pageH + "px");
+  return Math.round(window.innerWidth) + "x" + Math.round(pageH - top);
+}
+// One debounced path for rotation, full screen and resize. A change that lands while
+// a connection attempt is in flight is remembered and handled when it finishes.
+let sentSize = null, resizeTimer = null, pendingResize = false;
+function sizeMaybeChanged() {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => {
+    if (connecting) { pendingResize = true; return; }
+    if (viewportSize() !== sentSize) scheduleRetry(0);
+  }, 400);
+}
+window.addEventListener("resize", sizeMaybeChanged);
+document.addEventListener("fullscreenchange", sizeMaybeChanged);
+document.addEventListener("webkitfullscreenchange", sizeMaybeChanged);
+
+// Full screen without Safari's ✕ button = the home-screen app (Share → Add to Home Screen).
+// Safari's own full-screen mode is not used: it always shows a ✕ over the screen.
+const standalone = window.navigator.standalone === true;
+function isFullscreen() { return !!(document.fullscreenElement || document.webkitFullscreenElement); }
+
+function show(msg, withButton) {
+  statusEl.textContent = msg;
+  if (withButton) {
+    const b = document.createElement("button");
+    b.textContent = "Tap to show screen";
+    b.onclick = ev => { ev.stopPropagation(); v.play().then(() => { statusEl.hidden = true; }).catch(() => {}); };
+    statusEl.appendChild(document.createElement("br"));
+    statusEl.appendChild(b);
+  }
+  statusEl.hidden = false;
+}
+
+function showMoved() {
+  clearTimeout(retryTimer);
+  statusEl.textContent = MOVED_MSG;
+  const b = document.createElement("button");
+  b.textContent = "Show it here";
+  b.onclick = ev => { ev.stopPropagation(); movedAway = false; scheduleRetry(0); };
+  statusEl.appendChild(document.createElement("br"));
+  statusEl.appendChild(b);
+  statusEl.hidden = false;
+}
+
+function scheduleRetry(ms) {
+  clearTimeout(retryTimer);
+  retryTimer = setTimeout(connect, ms);
+}
+
+function waitForIce(p, ms) {
+  return new Promise(resolve => {
+    if (p.iceGatheringState === "complete") return resolve();
+    const t = setTimeout(resolve, ms);
+    p.addEventListener("icegatheringstatechange", () => {
+      if (p.iceGatheringState === "complete") { clearTimeout(t); resolve(); }
+    });
+  });
+}
+
+async function connect() {
+  if (connecting) return;
+  // Only a page on screen connects (the visibilitychange handler below starts it again), and
+  // a page whose screen moved to another window or iPad waits for its "Show it here" button:
+  // pages that share an id (two tabs, Split View, a copied link) would otherwise keep taking
+  // the screen from each other.
+  if (document.visibilityState === "hidden" || movedAway) return;
+  if (!key) { show("Not paired yet. On your Mac, click the RustyPad menu-bar icon → Pair a New iPad, and scan the code with this iPad's camera."); return; }
+  connecting = true;
+  try {
+    await connectOnce();
+  } finally {
+    connecting = false;
+    if (pendingResize) { pendingResize = false; if (viewportSize() !== sentSize) scheduleRetry(0); }
+  }
+}
+
+async function connectOnce() {
+  // The home-screen app keeps this page alive across reconnects: if the Mac now serves a
+  // newer page, load it (otherwise the iPad runs the old page until it is force-closed).
+  try {
+    const r = await fetch("/build", { cache: "no-store" });
+    const b = r.ok ? (await r.text()).trim() : "";
+    if (/^\d+$/.test(b) && b !== PAGE_BUILD) { location.reload(); return; }
+  } catch (e) {}
+  // The screen may have moved to another window while that request was out ("r").
+  if (movedAway) return;
+  endTouch();
+  prev = null; // playback stats restart with the new connection
+  pendingResize = false;
+  const size = viewportSize();
+  sentSize = size;
+  if (pc) { try { pc.close(); } catch (e) {} pc = null; }
+  // After a rejected key, or once it says another screen has RustyPad, the message stays up
+  // while the page quietly tries again (no flicker back to "Connecting…" every few seconds).
+  const busyShown = busySince && Date.now() - busySince >= BUSY_QUIET_MS;
+  if (!keyRejected && !busyShown) show("Connecting…");
+  const p = new RTCPeerConnection({ iceServers: [] });
+  pc = p;
+  p.addTransceiver("video", { direction: "recvonly" });
+  // Touches go to the Mac on this channel; the Mac clicks only if "Tap to Click" is on.
+  dc = p.createDataChannel("input", { ordered: true });
+  dc.onmessage = e => {
+    if (e.data === "t 1" || e.data === "t 0") { allowTurn = e.data === "t 1"; fitRotation(); }
+    // Another window or iPad with this id took the screen (only for this page's live connection).
+    if (e.data === "r" && pc === p) {
+      movedAway = true;
+      pc = null;
+      try { p.close(); } catch (err) {}
+      v.srcObject = null;
+      showMoved();
+    }
+  };
+  p.ontrack = e => {
+    // Show frames as soon as they arrive instead of buffering for smoothness.
+    try { if ("jitterBufferTarget" in e.receiver) e.receiver.jitterBufferTarget = 0; } catch (err) {}
+    try { e.receiver.playoutDelayHint = 0; } catch (err) {}
+    v.srcObject = e.streams[0] || new MediaStream([e.track]);
+    // Only for this page's live connection: a late failure must not cover the "moved" message.
+    v.play().catch(() => { if (pc === p && !movedAway) show("Ready.", true); });
+  };
+  p.onconnectionstatechange = () => {
+    if (pc !== p) return;
+    if (p.connectionState === "failed" || p.connectionState === "closed" || p.connectionState === "disconnected") {
+      show("Reconnecting…");
+      scheduleRetry(1500);
+    }
+  };
+  try {
+    await p.setLocalDescription(await p.createOffer());
+    await waitForIce(p, 2000);
+    // The key is never sent. The Mac hands out a nonce (one use, 30 s); the page signs
+    // "offer" | nonce | page id \n viewport \n offer body with the key, and the Mac signs its
+    // answer the same way.
+    const nr = await fetch("/nonce", { cache: "no-store" });
+    if (!nr.ok) throw new Error("server said " + nr.status);
+    const nonce = (await nr.text()).trim();
+    if (!/^[0-9a-f]{32}$/.test(nonce)) throw new Error("bad nonce");
+    const keyBytes = utf8Bytes(key);
+    const offerBytes = utf8Bytes(JSON.stringify(p.localDescription));
+    const auth = toHex(hmacSha256(keyBytes, concatBytes([utf8Bytes("offer" + nonce + PAGE_ID + "\n" + size + "\n"), offerBytes])));
+    if (movedAway) {
+      if (pc === p) pc = null;
+      try { p.close(); } catch (e) {}
+      return;
+    }
+    const r = await fetch("/offer", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-RustyPad-Nonce": nonce, "X-RustyPad-Auth": auth, "X-RustyPad-Viewport": size, "X-RustyPad-Page": PAGE_ID },
+      body: offerBytes,
+    });
+    if (r.status === 409) {
+      // The nonce expired or was pushed out: not a key problem. Get a new one and try again
+      // at once (a few times), without the "rejected" message.
+      if (pc === p) pc = null;
+      try { p.close(); } catch (e) {}
+      staleNonces++;
+      scheduleRetry(staleNonces <= 3 ? 0 : 3000);
+      return;
+    }
+    if (r.status === 403) {
+      // Anyone on the network can send a 403, so the saved key stays until the user scans a new code.
+      keyRejected = true;
+      show(REJECTED_MSG);
+      scheduleRetry(10000);
+      return;
+    }
+    if (r.status === 423) {
+      // Another screen has RustyPad (one at a time for now). Keep asking, so this iPad
+      // gets the screen as soon as the other one leaves.
+      if (pc === p) pc = null;
+      try { p.close(); } catch (e) {}
+      staleNonces = 0;
+      if (!busySince) busySince = Date.now();
+      const waited = Date.now() - busySince;
+      if (waited >= BUSY_QUIET_MS) show(BUSY_MSG);
+      scheduleRetry(waited < 60000 ? 3000 : 10000);
+      return;
+    }
+    busySince = 0;
+    if (!r.ok) throw new Error("server said " + r.status);
+    // Check that the answer comes from a Mac that has the key, before using any of it:
+    // "answer" | nonce | stats token | answer body.
+    const answerBytes = new Uint8Array(await r.arrayBuffer());
+    const session = r.headers.get("X-RustyPad-Session") || "";
+    const got = (r.headers.get("X-RustyPad-Auth") || "").toLowerCase();
+    const want = toHex(hmacSha256(keyBytes, concatBytes([utf8Bytes("answer" + nonce + session), answerBytes])));
+    if (!/^[0-9a-f]{32}$/.test(session) || got !== want) {
+      if (pc === p) pc = null;
+      try { p.close(); } catch (e) {}
+      show("Could not verify your Mac. Trying again…");
+      scheduleRetry(3000);
+      return;
+    }
+    keyRejected = false;
+    staleNonces = 0;
+    statsToken = session;
+    await p.setRemoteDescription(JSON.parse(new TextDecoder().decode(answerBytes)));
+  } catch (e) {
+    show("Waiting for your Mac…");
+    scheduleRetry(3000);
+  }
+}
+
+v.addEventListener("playing", () => { statusEl.hidden = true; });
+
+// Turn the picture a quarter when the Mac screen and the iPad differ in orientation.
+// The Mac says when (Orientation forced on the Mac; never while mirroring).
+let rotated = false, allowTurn = false;
+function fitRotation() {
+  const vw = v.videoWidth, vh = v.videoHeight;
+  const W = window.innerWidth, H = window.innerHeight - curTop;
+  rotated = allowTurn && !!(vw && vh) && Math.abs(vw - vh) > 8 && (vw > vh) !== (W > H);
+  document.documentElement.classList.toggle("rot", rotated);
+}
+v.addEventListener("resize", fitRotation);
+window.addEventListener("resize", fitRotation);
+
+// A touch point → position on the Mac screen (0..1), or null outside the picture.
+function toScreen(cx, cy) {
+  const vw = v.videoWidth, vh = v.videoHeight;
+  if (!vw || !vh) return null;
+  const W = window.innerWidth, H = window.innerHeight - curTop;
+  let x, y;
+  if (!rotated) {
+    const s = Math.min(W / vw, H / vh), cw = vw * s, ch = vh * s;
+    x = (cx - (W - cw) / 2) / cw;
+    y = (cy - curTop - (H - ch) / 2) / ch;
+  } else {
+    // Turned clockwise: the picture is vh wide and vw tall on the iPad.
+    const s = Math.min(W / vh, H / vw), dw = vh * s, dh = vw * s;
+    const sx = (cx - (W - dw) / 2) / dw, sy = (cy - curTop - (H - dh) / 2) / dh;
+    x = sy; y = 1 - sx;
+  }
+  return [x, y];
+}
+
+// Tap = click, drag = drag. One finger only; the first finger down leads.
+let touchId = null, pendingMove = null, moveQueued = false, lastPt = null;
+// Forget a touch whose end never arrived (app switch, gesture, reconnect), so taps keep working,
+// and tell the Mac to let go of the button it is holding for it.
+function endTouch() {
+  if (touchId !== null) sendTouch("c", [0, 0]);
+  touchId = null; pendingMove = null; lastPt = null;
+}
+// While a finger rests without moving, repeat its position: the Mac lets go of the button
+// if it hears nothing for 1.5 s (the page died or the network dropped mid-drag).
+setInterval(() => { if (touchId !== null && lastPt) sendTouch("m", lastPt); }, 500);
+window.addEventListener("blur", endTouch);
+// Diagnostics, reported in the stats line: which layer a tap gets lost in.
+const tch = { start: 0, down: 0, ignored: 0, sent: 0 };
+document.addEventListener("touchstart", () => { tch.start++; }, { passive: true, capture: true });
+function sendTouch(kind, pt) {
+  if (dc && dc.readyState === "open") tch.sent++, dc.send(kind + " " + pt[0].toFixed(5) + " " + pt[1].toFixed(5));
+}
+const clamp = pt => [Math.min(1, Math.max(0, pt[0])), Math.min(1, Math.max(0, pt[1]))];
+document.addEventListener("pointerdown", e => {
+  tch.down++;
+  if (touchId !== null || !statusEl.hidden) { tch.ignored++; return; }
+  const pt = toScreen(e.clientX, e.clientY);
+  if (!pt || pt[0] < 0 || pt[0] > 1 || pt[1] < 0 || pt[1] > 1) { tch.ignored++; return; }
+  touchId = e.pointerId;
+  lastPt = pt;
+  e.preventDefault();
+  sendTouch("d", pt);
+});
+document.addEventListener("pointermove", e => {
+  if (e.pointerId !== touchId) return;
+  e.preventDefault();
+  const pt = toScreen(e.clientX, e.clientY);
+  if (!pt) return;
+  pendingMove = lastPt = clamp(pt);
+  if (!moveQueued) {
+    moveQueued = true;
+    requestAnimationFrame(() => { moveQueued = false; if (pendingMove && touchId !== null) sendTouch("m", pendingMove); pendingMove = null; });
+  }
+});
+function touchEnd(e) {
+  if (e.pointerId !== touchId) return;
+  touchId = null;
+  pendingMove = lastPt = null;
+  const pt = toScreen(e.clientX, e.clientY);
+  sendTouch("u", pt ? clamp(pt) : [0.5, 0.5]);
+}
+document.addEventListener("pointerup", touchEnd);
+document.addEventListener("pointercancel", touchEnd);
+
+// Every 5 s, send playback numbers to the Mac so lag can be diagnosed from its log.
+let prev = null;
+setInterval(async () => {
+  if (!pc || pc.connectionState !== "connected") return;
+  const st = await pc.getStats();
+  let r = null, pair = null;
+  st.forEach(x => {
+    if (x.type === "inbound-rtp" && x.kind === "video") r = x;
+    if (x.type === "candidate-pair" && x.state === "succeeded" && x.nominated) pair = x;
+  });
+  if (!r) return;
+  const cur = { t: performance.now(), dec: r.framesDecoded || 0, drop: r.framesDropped || 0, lost: r.packetsLost || 0,
+                nack: r.nackCount || 0, pli: r.pliCount || 0, jb: r.jitterBufferDelay || 0, jbn: r.jitterBufferEmittedCount || 0,
+                dt: r.totalDecodeTime || 0, recv: r.packetsReceived || 0, fr: r.framesReceived || 0 };
+  if (prev) {
+    const secs = (cur.t - prev.t) / 1000, n = cur.dec - prev.dec;
+    const line = `fps_decoded=${(n / secs).toFixed(1)} received=${((cur.fr - prev.fr) / secs).toFixed(1)} dropped=${cur.drop - prev.drop}` +
+      ` pkts=${cur.recv - prev.recv} lost=${cur.lost - prev.lost} nack=${cur.nack - prev.nack} pli=${cur.pli - prev.pli}` +
+      ` jitterbuf_ms=${cur.jbn > prev.jbn ? ((cur.jb - prev.jb) / (cur.jbn - prev.jbn) * 1000).toFixed(0) : "-"}` +
+      ` decode_ms=${n > 0 ? ((cur.dt - prev.dt) / n * 1000).toFixed(1) : "-"}` +
+      ` rtt_ms=${pair && pair.currentRoundTripTime != null ? (pair.currentRoundTripTime * 1000).toFixed(0) : "-"}` +
+      ` size=${r.frameWidth}x${r.frameHeight} decoder=${r.decoderImplementation || "?"}` +
+      ` page=${PAGE_BUILD} app=${standalone ? 1 : 0} dc=${dc ? dc.readyState : "none"}` +
+      ` touchstart=${tch.start} pointerdown=${tch.down} ignored=${tch.ignored} sent=${tch.sent}` +
+      ` inner=${innerWidth}x${innerHeight} screen=${screen.width}x${screen.height} vv=${visualViewport ? Math.round(visualViewport.width) + "x" + Math.round(visualViewport.height) : "-"}` +
+      ` video_box=${Math.round(v.getBoundingClientRect().width)}x${Math.round(v.getBoundingClientRect().height)}@${Math.round(v.getBoundingClientRect().top)}` +
+      ` top=${curTop} safe=${Math.round(document.getElementById("safe").getBoundingClientRect().height)} doc=${document.documentElement.clientWidth}x${document.documentElement.clientHeight}`;
+    fetch("/stats", { method: "POST", headers: { "X-RustyPad-Session": statsToken }, body: line }).catch(() => {});
+  }
+  prev = cur;
+}, 5000);
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") endTouch();
+  // Back on screen: connect if not connected, and send a size change made while hidden
+  // (connect() skips hidden pages, so a rotation in the background was never sent).
+  if (document.visibilityState === "visible" && (!pc || pc.connectionState !== "connected" || viewportSize() !== sentSize)) scheduleRetry(0);
+});
+connect();
+</script>
+</body>
+</html>
