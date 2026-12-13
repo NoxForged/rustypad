@@ -28,7 +28,8 @@ MacBook on 2026-12-12; Deskreen's CPU use while streaming wasn't measured.
 
 ## Requirements
 
-- macOS 14 or later. Tested on Apple silicon Macs running macOS 26 and 27. Intel Macs have not been tried.
+- macOS 14 or later to run it. Building it (Homebrew does this for you) needs Xcode 26 or its Command Line
+  Tools. Tested on Apple silicon Macs running macOS 26 and 27. Intel Macs have not been tried.
 - An iPad with Safari, on the same Wi-Fi network as the Mac. Tested with an iPad mini.
 - A network you trust, such as your home Wi-Fi (see Security below).
 
@@ -53,7 +54,8 @@ Reports that it worked fine are useful too.
 brew install noxforged/tap/rustypad
 ```
 
-**From source.** You need Rust 1.89 or later, plus Xcode or the Command Line Tools:
+**From source.** You need Rust 1.89 or later, plus Xcode 26 or its Command Line Tools (the build needs the
+macOS 26 SDK). Homebrew builds from source too, so it needs the same:
 
 ```
 git clone https://github.com/noxforged/rustypad

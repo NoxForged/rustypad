@@ -10,7 +10,8 @@ versions, and how it ran. "It worked fine" is a useful report too.
 
 ## Build and run
 
-You need macOS 14 or later on Apple silicon, Rust 1.89 or later, and Xcode or the Command Line Tools.
+You need an Apple silicon Mac, Rust 1.89 or later, and Xcode 26 or its Command Line Tools (the build needs the
+macOS 26 SDK).
 
 ```
 git clone https://github.com/NoxForged/rustypad
