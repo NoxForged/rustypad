@@ -8,14 +8,17 @@
 
 <p align="center">by Nox Forged</p>
 
-![A MacBook Neo with an iPad mini standing at its right side, drawn to real size and labelled. A terminal window is dragged from the Mac's screen onto the iPad, where it fills the iPad's tall portrait screen.](docs/demo.gif)
+<p align="center"><a href="https://github.com/NoxForged/rustypad/actions/workflows/ci.yml"><img src="https://github.com/NoxForged/rustypad/actions/workflows/ci.yml/badge.svg" alt="CI status"></a></p>
+
+![A MacBook Neo with an iPad mini standing at its right side, drawn to real size and labelled. A terminal window is dragged from the Mac's screen onto the iPad, where it fills the iPad's tall portrait screen, while a code editor and a browser window split the Mac's screen side by side.](docs/demo.gif)
 
 Use an iPad as a second screen for your Mac, in portrait or landscape, over your own Wi-Fi. RustyPad adds a
 real extra display to macOS and streams it to Safari on the iPad. There's nothing to install on the iPad, and no
 account or subscription.
 
-Why it exists: Apple's Sidecar only shows the iPad in landscape. It has no portrait mode (tested on an iPad
-mini), so a tall iPad standing beside your Mac goes to waste. RustyPad gives you that portrait screen.
+> [!WARNING]
+> **Apple's Sidecar has no portrait mode.** It only shows the iPad in landscape (tested on an iPad mini), so a
+> tall iPad standing beside your Mac goes to waste. RustyPad gives you that portrait screen.
 
 RustyPad collects no data: no account, no tracking, no analytics, nothing leaves your network.
 
@@ -25,7 +28,8 @@ MacBook on 2026-12-12; Deskreen's CPU use while streaming wasn't measured.
 
 ## Requirements
 
-- macOS 14 or later. Tested on Apple silicon Macs running macOS 26 and 27. Intel Macs have not been tried.
+- macOS 14 or later to run it. Building it (Homebrew does this for you) needs Xcode 26 or its Command Line
+  Tools. Tested on Apple silicon Macs running macOS 26 and 27. Intel Macs have not been tried.
 - An iPad with Safari, on the same Wi-Fi network as the Mac. Tested with an iPad mini.
 - A network you trust, such as your home Wi-Fi (see Security below).
 
@@ -50,7 +54,8 @@ Reports that it worked fine are useful too.
 brew install noxforged/tap/rustypad
 ```
 
-**From source.** You need Rust 1.89 or later, plus Xcode or the Command Line Tools:
+**From source.** You need Rust 1.89 or later, plus Xcode 26 or its Command Line Tools (the build needs the
+macOS 26 SDK). Homebrew builds from source too, so it needs the same:
 
 ```
 git clone https://github.com/noxforged/rustypad
