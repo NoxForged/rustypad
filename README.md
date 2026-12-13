@@ -8,14 +8,17 @@
 
 <p align="center">by Nox Forged</p>
 
-![A MacBook Neo with an iPad mini standing at its right side, drawn to real size and labelled. A terminal window is dragged from the Mac's screen onto the iPad, where it fills the iPad's tall portrait screen.](docs/demo.gif)
+<p align="center"><a href="https://github.com/NoxForged/rustypad/actions/workflows/ci.yml"><img src="https://github.com/NoxForged/rustypad/actions/workflows/ci.yml/badge.svg" alt="CI status"></a></p>
+
+![A MacBook Neo with an iPad mini standing at its right side, drawn to real size and labelled. A terminal window is dragged from the Mac's screen onto the iPad, where it fills the iPad's tall portrait screen, while a code editor and a browser window split the Mac's screen side by side.](docs/demo.gif)
 
 Use an iPad as a second screen for your Mac, in portrait or landscape, over your own Wi-Fi. RustyPad adds a
 real extra display to macOS and streams it to Safari on the iPad. There's nothing to install on the iPad, and no
 account or subscription.
 
-Why it exists: Apple's Sidecar only shows the iPad in landscape. It has no portrait mode (tested on an iPad
-mini), so a tall iPad standing beside your Mac goes to waste. RustyPad gives you that portrait screen.
+> [!WARNING]
+> **Apple's Sidecar has no portrait mode.** It only shows the iPad in landscape (tested on an iPad mini), so a
+> tall iPad standing beside your Mac goes to waste. RustyPad gives you that portrait screen.
 
 RustyPad collects no data: no account, no tracking, no analytics, nothing leaves your network.
 
