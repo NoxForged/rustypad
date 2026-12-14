@@ -26,13 +26,19 @@ account or subscription.
 
 RustyPad collects no data: no account, no tracking, no analytics, nothing leaves your network.
 
+> [!NOTE]
+> **Installing needs macOS Sequoia 15.6 or later, with Xcode 26 or its Command Line Tools.** There's no
+> ready-made download yet, so RustyPad is built on your Mac when you install it (Homebrew does this for you),
+> and one of the libraries it uses needs the macOS 26 SDK that comes with Xcode 26. Xcode 26 itself needs
+> macOS 15.6 or later, so older Macs can't build it for now.
+
 Deskreen CE is 43 times bigger (386 MB vs 9 MB) and uses 5–8 times more memory sitting idle (182–325 MB) than
 RustyPad uses while streaming (39–40 MB). Measured with Deskreen CE 3.2.16 (installed with Homebrew) on a
 MacBook on 2026-12-12; Deskreen's CPU use while streaming wasn't measured.
 
 ## Requirements
 
-- **Mac:** macOS 14 or later. Best on an Apple silicon Mac (M1, 2020, or newer): the video is encoded by the
+- **Mac:** macOS Sequoia 15.6 or later to install (see the note at the top). Best on an Apple silicon Mac (M1, 2020, or newer): the video is encoded by the
   Mac's built-in hardware encoder. Tested running on a MacBook Neo (A18 Pro) with macOS 26.4, and built and
   tested on macOS 27. Building it (Homebrew does this for you) needs Xcode 26 or its Command Line Tools. Intel
   Macs haven't been tried, and macOS 26 is the last macOS for Intel.
