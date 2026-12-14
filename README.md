@@ -19,6 +19,10 @@ account or subscription.
 > [!WARNING]
 > **Apple's Sidecar has no portrait mode.** It only shows the iPad in landscape (tested on an iPad mini), so a
 > tall iPad standing beside your Mac goes to waste. RustyPad gives you that portrait screen.
+>
+> **Deskreen charges for it.** Rotating its stream to portrait is a Pro feature ($24.99 a year). RustyPad does
+> portrait for free, and because it's written in Rust it stays lean: a 9 MB app using 39–40 MB of memory while
+> streaming, against Deskreen CE's 386 MB app using 182–325 MB sitting idle.
 
 RustyPad collects no data: no account, no tracking, no analytics, nothing leaves your network.
 
@@ -28,9 +32,13 @@ MacBook on 2026-12-12; Deskreen's CPU use while streaming wasn't measured.
 
 ## Requirements
 
-- macOS 14 or later to run it. Building it (Homebrew does this for you) needs Xcode 26 or its Command Line
-  Tools. Tested on Apple silicon Macs running macOS 26 and 27. Intel Macs have not been tried.
-- An iPad with Safari, on the same Wi-Fi network as the Mac. Tested with an iPad mini.
+- **Mac:** macOS 14 or later. Best on an Apple silicon Mac (M1, 2020, or newer): the video is encoded by the
+  Mac's built-in hardware encoder. Tested running on a MacBook Neo (A18 Pro) with macOS 26.4, and built and
+  tested on macOS 27. Building it (Homebrew does this for you) needs Xcode 26 or its Command Line Tools. Intel
+  Macs haven't been tried, and macOS 26 is the last macOS for Intel.
+- **iPad:** works best with an iPad mini 6 (2021) or newer, the oldest mini still getting iPadOS updates
+  (iPadOS 27 dropped the mini 5). Other iPads with Safari should work; please send a device report. It needs
+  to be on the same Wi-Fi network as the Mac. Tested with an iPad mini.
 - A network you trust, such as your home Wi-Fi (see Security below).
 
 The iPad's screen is made with a macOS feature Apple has not published (`CGVirtualDisplay`). A macOS update can
@@ -187,7 +195,7 @@ means those pages did not say.
 | Sidecar [1] | Free | Yes | No | USB, wireless | Built in | No |
 | Duet [2] | $3.99/mo+ | Yes | Yes | USB, wireless | Yes | No |
 | Luna [3] | $89.99 | Yes | No | Wi-Fi, USB | Yes | No |
-| Deskreen CE [4] | Free | Unclear | Unclear | Wi-Fi (local) | No | Yes (AGPL) |
+| Deskreen CE [4] | Free | Unclear | Paid | Wi-Fi (local) | No | Yes (AGPL) |
 | spacedesk [5] | Free | Yes | Unclear | USB, Wi-Fi, LAN | Yes | No |
 | Weylus [6] | Free | Mirrors | Unclear | Wireless | No | Yes |
 | BetterDisplay [7] | Pro $21.99 | Via Sidecar | Yes (Pro) | Via Sidecar | No | No |
@@ -203,7 +211,9 @@ Notes on the table:
 - **Duet:** $3.99 a month up to $79.99 a year, from an App Store tracker (the direct price is unconfirmed);
   portrait per a help-center snippet.
 - **Luna:** landscape only per Astropad's help; needs the Luna dongle.
-- **Deskreen CE:** whether it extends the desktop on macOS isn't stated; it works in any browser.
+- **Deskreen CE:** whether it extends the desktop on macOS isn't stated; it works in any browser. Turning the
+  picture ("Rotate stream in the viewer") is a Deskreen Pro feature, $24.99 a year; the free Community Edition
+  can't do it and allows one connected device (deskreen.com/download/compare, checked 2026-12-13).
 - **spacedesk:** free for private use, commercial license price unknown; a browser viewer is in beta.
 - **Weylus:** mirrors the screen; extending on macOS isn't stated.
 - **BetterDisplay:** makes virtual screens on the Mac and needs Sidecar to reach the iPad; portrait is a
