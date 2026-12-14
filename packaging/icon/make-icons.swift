@@ -66,9 +66,10 @@ func png(width: Int, height: Int, _ draw: (CGRect) -> Void) -> Data {
 let out = URL(fileURLWithPath: CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : ".")
 try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
 
-// Menu bar: 18pt tall, 38pt wide to fit both screens to scale. @1x and @2x.
+// Menu bar: 13pt tall, 26pt wide (the mark is about 25 x 11 pt, both screens to scale, 1pt air
+// above and below), so it sits level with the other menu-bar icons. @1x and @2x.
 for scale in [1, 2] {
-    let h = 18 * scale, w = 38 * scale
+    let h = 13 * scale, w = 26 * scale
     let data = png(width: w, height: h) { r in drawMark(in: r.insetBy(dx: 0, dy: CGFloat(scale))) }
     try data.write(to: out.appendingPathComponent(scale == 1 ? "menubar.png" : "menubar@2x.png"))
 }

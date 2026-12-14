@@ -69,7 +69,7 @@ static NSImage *qr_image(NSString *text, CGFloat side) {
 
     NSImage *mark = [NSImage imageNamed:@"menubar"];
     if (mark) {
-        mark.size = NSMakeSize(38, 18);
+        mark.size = NSMakeSize(26, 13);
         self.liveIcon = mark;
         self.monoIcon = [mark copy];
         self.monoIcon.template = YES;
