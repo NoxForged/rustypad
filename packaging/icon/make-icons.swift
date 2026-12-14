@@ -1,22 +1,29 @@
 // Draws RustyPad's icons with CoreGraphics (no external tools):
-//   a big square for the Mac (deep blood orange) and a portrait rectangle for the iPad (red),
-//   side by side, vertically centered (the menu-bar mark matches app icon F).
+//   the MacBook Neo's screen (copper rust) and an iPad mini 6 screen in portrait (reddish brown),
+//   to real scale, side by side, vertically centered (the menu-bar mark matches the app icon).
 // Usage: swift make-icons.swift <out-dir>
 import AppKit
 
-let bloodOrange = NSColor(srgbRed: 0xA8 / 255.0, green: 0x32 / 255.0, blue: 0x1C / 255.0, alpha: 1)
-let red = NSColor(srgbRed: 0xC8 / 255.0, green: 0x10 / 255.0, blue: 0x2E / 255.0, alpha: 1)
-let orange = NSColor(srgbRed: 0xE8 / 255.0, green: 0x5D / 255.0, blue: 0x24 / 255.0, alpha: 1)
+let bloodOrange = NSColor(srgbRed: 0x93 / 255.0, green: 0x40 / 255.0, blue: 0x1A / 255.0, alpha: 1)
+let red = NSColor(srgbRed: 0x6E / 255.0, green: 0x2A / 255.0, blue: 0x12 / 255.0, alpha: 1)
+let orange = NSColor(srgbRed: 0xC9 / 255.0, green: 0x66 / 255.0, blue: 0x2B / 255.0, alpha: 1)
 
-/// Draws the mark centered in `rect`: the Mac (a square) and the iPad in portrait beside it,
-/// in the same proportions as app icon F.
+// Real screen sizes in mm: MacBook Neo 279.4 x 174.8 (measured on Neo), iPad mini 6 in portrait
+// 115.9 x 176.6 (8.3", 1488 x 2266 px at 326 ppi). Both are drawn to scale, side by side, centered.
+let macW: CGFloat = 279.4, macH: CGFloat = 174.8, ipadW: CGFloat = 115.9, ipadH: CGFloat = 176.6, gapMM: CGFloat = 12
+func markRects(fitting r: CGRect) -> (CGRect, CGRect) {
+    let totalW = macW + gapMM + ipadW, totalH = max(macH, ipadH)
+    let k = min(r.width / totalW, r.height / totalH)
+    let x0 = r.midX - totalW * k / 2
+    let mac = CGRect(x: x0, y: r.midY - macH * k / 2, width: macW * k, height: macH * k)
+    let pad = CGRect(x: x0 + (macW + gapMM) * k, y: r.midY - ipadH * k / 2, width: ipadW * k, height: ipadH * k)
+    return (mac, pad)
+}
+
+/// Draws the mark centered in `rect`: the Mac's screen and the iPad in portrait beside it, to scale.
 func drawMark(in rect: CGRect) {
-    let big = rect.height * 0.9
-    let padW = big * 0.50, padH = big * 0.72, gap = big * 0.07
-    let x0 = rect.midX - (big + gap + padW) / 2
-    let stroke = max(1, big * 0.045) // outline width, drawn inside each shape
-    let bigRect = CGRect(x: x0, y: rect.midY - big / 2, width: big, height: big)
-    let padRect = CGRect(x: x0 + big + gap, y: rect.midY - padH / 2, width: padW, height: padH)
+    let (bigRect, padRect) = markRects(fitting: rect)
+    let stroke = max(1, bigRect.height * 0.045) // outline width, drawn inside each shape
     drawSquare(bigRect, fill: bloodOrange, stroke: stroke)
     drawSquare(padRect, fill: red, stroke: stroke)
 }
@@ -59,21 +66,21 @@ func png(width: Int, height: Int, _ draw: (CGRect) -> Void) -> Data {
 let out = URL(fileURLWithPath: CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : ".")
 try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
 
-// Menu bar: 18pt tall, wider than tall to fit both shapes. @1x and @2x.
+// Menu bar: 18pt tall, 38pt wide to fit both screens to scale. @1x and @2x.
 for scale in [1, 2] {
-    let h = 18 * scale, w = 26 * scale
+    let h = 18 * scale, w = 38 * scale
     let data = png(width: w, height: h) { r in drawMark(in: r.insetBy(dx: 0, dy: CGFloat(scale))) }
     try data.write(to: out.appendingPathComponent(scale == 1 ? "menubar.png" : "menubar@2x.png"))
 }
 
-// App icon (option B): dark charcoal tile, the two squares
-// glowing in blood orange and red. macOS tile size (824/1024), soft shadow, top highlight.
+// App icon: dark charcoal tile with the two screens in copper rust and reddish brown.
+// macOS tile size (824/1024), soft shadow, top highlight.
 // Refined 2026-12-13 (option F): the small square became a portrait iPad, a faint glow, a soft
 // top highlight on each shape, a thin light rim on the tile, colors 8% calmer.
 let charcoalTop = NSColor(srgbRed: 0.21, green: 0.21, blue: 0.23, alpha: 1)
 let charcoalBottom = NSColor(srgbRed: 0.12, green: 0.12, blue: 0.13, alpha: 1)
 func calmer(_ c: NSColor) -> NSColor { c.blended(withFraction: 0.08, of: NSColor(white: 0.5, alpha: 1))! }
-let brightRed = NSColor(srgbRed: 0.93, green: 0.20, blue: 0.30, alpha: 1)
+let brightRed = NSColor(srgbRed: 0xA0 / 255.0, green: 0x44 / 255.0, blue: 0x24 / 255.0, alpha: 1)
 
 func drawAppIcon(in canvas: CGRect) {
     let s = canvas.width * 824 / 1024
@@ -99,15 +106,14 @@ func drawAppIcon(in canvas: CGRect) {
     NSColor.white.withAlphaComponent(0.10).setStroke()
     rim.stroke()
 
-    // The Mac (a square) and the iPad standing in portrait beside it.
-    let big = s * 0.46, padW = big * 0.50, padH = big * 0.72, gap = big * 0.07
-    let x0 = r.midX - (big + gap + padW) / 2
+    // The Mac's screen and the iPad standing in portrait beside it, to scale (2026-12-13, rust colors).
+    let (macRect, padRect) = markRects(fitting: CGRect(x: r.midX - s * 0.39, y: r.midY - s * 0.3, width: s * 0.78, height: s * 0.6))
     let squares: [(CGRect, NSColor, NSColor)] = [
-        (CGRect(x: x0, y: r.midY - big / 2, width: big, height: big), calmer(orange), calmer(bloodOrange)),
-        (CGRect(x: x0 + big + gap, y: r.midY - padH / 2, width: padW, height: padH), calmer(brightRed), calmer(red)),
+        (macRect, calmer(orange), calmer(bloodOrange)),
+        (padRect, calmer(brightRed), calmer(red)),
     ]
     for (q, top, bottom) in squares {
-        let rad = min(q.width, q.height) * 0.14
+        let rad = min(q.width, q.height) * 0.10
         let path = NSBezierPath(roundedRect: q, xRadius: rad, yRadius: rad)
         // a faint glow in the shape's own color
         NSGraphicsContext.saveGraphicsState()
