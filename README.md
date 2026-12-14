@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/icon.png" width="128" alt="RustyPad icon: an orange square for the Mac beside a red tall rectangle for the iPad">
+  <img src="docs/icon.png" width="80" alt="RustyPad icon: a wide copper screen for the Mac beside a tall rust-brown screen for the iPad, drawn to scale">
 </p>
 
 <h1 align="center"><img src="docs/wordmark.png" height="56" alt="RustyPad"></h1>
