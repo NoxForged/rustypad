@@ -196,9 +196,7 @@ means those pages did not say.
 | Duet [2] | $3.99/mo+ | Yes | Yes | USB, wireless | Yes | No |
 | Luna [3] | $89.99 | Yes | No | Wi-Fi, USB | Yes | No |
 | Deskreen CE [4] | Free | Unclear | Paid | Wi-Fi (local) | No | Yes (AGPL) |
-| spacedesk [5] | Free | Yes | Unclear | USB, Wi-Fi, LAN | Yes | No |
-| Weylus [6] | Free | Mirrors | Unclear | Wireless | No | Yes |
-| BetterDisplay [7] | Pro $21.99 | Via Sidecar | Yes (Pro) | Via Sidecar | No | No |
+| BetterDisplay [5] | Pro $21.99 | Via Sidecar | Yes (Pro) | Via Sidecar | No | No |
 
 Notes on the table:
 
@@ -206,7 +204,7 @@ Notes on the table:
   7-25 ms over Wi-Fi and 1-4 ms wired (Astropad's figures). Duet says "lowest latency" and BetterDisplay says it
   "can introduce latency", both without figures. The others publish nothing.
 - **Sidecar:** landscape only. Tested on an iPad mini, and BetterDisplay also says there is no native
-  portrait [7]; Apple's page doesn't mention it.
+  portrait [5]; Apple's page doesn't mention it.
   Wireless needs the devices within 10 m with Bluetooth, Wi-Fi and Handoff on.
 - **Duet:** $3.99 a month up to $79.99 a year, from an App Store tracker (the direct price is unconfirmed);
   portrait per a help-center snippet.
@@ -214,8 +212,6 @@ Notes on the table:
 - **Deskreen CE:** whether it extends the desktop on macOS isn't stated; it works in any browser. Turning the
   picture ("Rotate stream in the viewer") is a Deskreen Pro feature, $24.99 a year; the free Community Edition
   can't do it and allows one connected device (deskreen.com/download/compare, checked 2026-12-13).
-- **spacedesk:** free for private use, commercial license price unknown; a browser viewer is in beta.
-- **Weylus:** mirrors the screen; extending on macOS isn't stated.
 - **BetterDisplay:** makes virtual screens on the Mac and needs Sidecar to reach the iPad; portrait is a
   rotated stream over Sidecar with Pro. The free version doesn't reach the iPad.
 
@@ -232,9 +228,7 @@ Sources:
 2. Duet Display: https://apppricinglab.com/app/apple/935754064 ; https://www.duetdisplay.com/ ; https://www.duetdisplay.com/help-center/how-do-i-set-the-orientation-to-portrait-or-landscape
 3. Luna Display: https://astropad.com/product/lunadisplay/ ; https://astropad.com/luna-display-modes/ ; https://help.astropad.com/article/248-luna-rotate-vertical-ipad
 4. Deskreen: https://github.com/pavlobu/deskreen ; https://deskreen.com ; https://deskreen.com/en/download
-5. spacedesk: https://www.spacedesk.net/download/ ; https://www.spacedesk.net/ ; https://www.spacedesk.net/licensing/
-6. Weylus: https://github.com/H-M-H/Weylus
-7. BetterDisplay: https://betterdisplay.pro/guide/tutorials/rotated-sidecar/ ; https://betterdisplay.pro/guide/licensing/free-and-pro-features/ ; https://betterdisplay.pro/guide/technical-reference/streaming/
+5. BetterDisplay: https://betterdisplay.pro/guide/tutorials/rotated-sidecar/ ; https://betterdisplay.pro/guide/licensing/free-and-pro-features/ ; https://betterdisplay.pro/guide/technical-reference/streaming/
 
 ## How it works
 
