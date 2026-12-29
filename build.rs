@@ -31,7 +31,7 @@ fn main() {
         }
         _ => println!("cargo:warning=xcrun could not find swift: install Xcode or the Command Line Tools (xcode-select --install)"),
     }
-    for fw in ["Foundation", "CoreGraphics", "ApplicationServices", "AppKit", "CoreImage", "ServiceManagement"] {
+    for fw in ["Foundation", "CoreGraphics", "ApplicationServices", "AppKit", "CoreImage", "ServiceManagement", "UserNotifications"] {
         println!("cargo:rustc-link-lib=framework={fw}");
     }
 }

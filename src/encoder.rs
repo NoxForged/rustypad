@@ -141,10 +141,12 @@ struct LastFrame {
     image: *mut c_void,
     pts: CMTime,
     at: std::time::Instant,
+    /// When the picture last changed for the iPad: a newly captured frame, or a keyframe.
+    fresh_at: std::time::Instant,
 }
 
-// The session is used from the capture queue only; VideoToolbox sessions are
-// thread-safe for encode calls.
+// The session is used from the capture queue (`encode`) and the capture thread (`repeat`);
+// VideoToolbox sessions are thread-safe for encode calls.
 unsafe impl Send for Encoder {}
 unsafe impl Sync for Encoder {}
 
@@ -205,7 +207,10 @@ impl Encoder {
                 set(kVTCompressionPropertyKey_RealTime, kCFBooleanTrue, "RealTime")?;
                 set(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse, "AllowFrameReordering")?;
                 set(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel, "ProfileLevel")?;
-                set_i32(kVTCompressionPropertyKey_MaxKeyFrameInterval, fps * 2, "MaxKeyFrameInterval")?;
+                // Keyframes only when asked for (a new viewer, or the iPad lost a frame and says
+                // so). One every 2 s also came on a still screen, where the last frame is sent
+                // again: about 1 MB each time, and a soft picture until the next frames sharpen it.
+                set_i32(kVTCompressionPropertyKey_MaxKeyFrameInterval, i32::MAX, "MaxKeyFrameInterval")?;
                 set_i32(kVTCompressionPropertyKey_AverageBitRate, bitrate, "AverageBitRate")?;
                 set_i32(kVTCompressionPropertyKey_ExpectedFrameRate, fps, "ExpectedFrameRate")?;
                 let st = VTCompressionSessionPrepareToEncodeFrames(session);
@@ -234,40 +239,74 @@ impl Encoder {
             return Ok(());
         }
         let mut last = self.last.lock().unwrap();
-        let props = if self.force_key.swap(false, Ordering::Relaxed) { self.key_props } else { ptr::null() };
+        // Times must keep increasing. A frame sent again got its time from the clock, which
+        // can be just past the capture time of a frame that was already on its way.
+        let pts = match last.as_ref() {
+            Some(l) if l.pts.timescale == pts.timescale && pts.value <= l.pts.value => CMTime { value: l.pts.value + 1, ..pts },
+            _ => pts,
+        };
+        let key = self.force_key.swap(false, Ordering::Relaxed);
+        let props = if key { self.key_props } else { ptr::null() };
         let st = unsafe {
             VTCompressionSessionEncodeFrame(self.session, image_buffer, pts, CMTime::INVALID, props, ptr::null_mut(), ptr::null_mut())
         };
         unsafe { CFRetain(image_buffer as CFTypeRef) };
-        if let Some(old) = last.replace(LastFrame { image: image_buffer, pts, at: std::time::Instant::now() }) {
+        let now = std::time::Instant::now();
+        if let Some(old) = last.replace(LastFrame { image: image_buffer, pts, at: now, fresh_at: now }) {
             unsafe { CFRelease(old.image as CFTypeRef) };
         }
-        if st != 0 { Err(format!("EncodeFrame failed: {st}")) } else { Ok(()) }
+        if st != 0 {
+            if key {
+                self.force_key.store(true, Ordering::Relaxed); // still wanted: the next frame asks again
+            }
+            return Err(format!("EncodeFrame failed: {st}"));
+        }
+        Ok(())
     }
 
-    /// How long ago the last frame was captured, if any.
+    /// How long ago a frame was last encoded (a captured one, or the last one sent again), if any.
     pub fn last_frame_age(&self) -> Option<std::time::Duration> {
         self.last.lock().unwrap().as_ref().map(|l| l.at.elapsed())
     }
 
-    /// Encode the last captured image again, as a keyframe (still screen: nothing new is
-    /// coming). Returns false if there is no frame yet.
-    pub fn repeat_as_keyframe(&self) -> Result<bool, String> {
+    /// How long since the picture last changed for the iPad (a newly captured frame, or a
+    /// keyframe): for a while after that, sending the frame again still sharpens it.
+    pub fn fresh_age(&self) -> Option<std::time::Duration> {
+        self.last.lock().unwrap().as_ref().map(|l| l.fresh_at.elapsed())
+    }
+
+    /// A keyframe was asked for and has not gone out yet.
+    pub fn keyframe_wanted(&self) -> bool {
+        self.force_key.load(Ordering::Relaxed)
+    }
+
+    /// Encode the last captured image again (still screen: nothing new is coming). A keyframe
+    /// when `key` is set or one was asked for; otherwise an ordinary frame, which sharpens the
+    /// picture the iPad already has. Returns false if there is no frame yet.
+    pub fn repeat(&self, key: bool) -> Result<bool, String> {
         let mut last = self.last.lock().unwrap();
         let Some(l) = last.as_mut() else { return Ok(false) };
         // Presentation times must keep increasing: the old time plus the time since.
         let ts = l.pts.timescale.max(1) as f64;
         let step = ((l.at.elapsed().as_secs_f64() * ts) as i64).max(1);
         let pts = CMTime { value: l.pts.value + step, ..l.pts };
-        self.force_key.store(false, Ordering::Relaxed);
+        let key = self.force_key.swap(false, Ordering::Relaxed) || key;
+        let props = if key { self.key_props } else { ptr::null() };
         let st = unsafe {
-            VTCompressionSessionEncodeFrame(self.session, l.image, pts, CMTime::INVALID, self.key_props, ptr::null_mut(), ptr::null_mut())
+            VTCompressionSessionEncodeFrame(self.session, l.image, pts, CMTime::INVALID, props, ptr::null_mut(), ptr::null_mut())
         };
+        // Also on failure, so the caller tries again at its own pace and not on every pass.
+        l.at = std::time::Instant::now();
         if st != 0 {
+            if key {
+                self.force_key.store(true, Ordering::Relaxed); // still wanted: the next frame asks again
+            }
             return Err(format!("EncodeFrame (repeat) failed: {st}"));
         }
         l.pts = pts;
-        l.at = std::time::Instant::now();
+        if key {
+            l.fresh_at = l.at;
+        }
         Ok(true)
     }
 }
@@ -362,4 +401,170 @@ unsafe fn to_annex_b(sbuf: CMSampleBufferRef) -> Option<EncodedFrame> {
         i += n;
     }
     Some(EncodedFrame { data: out, keyframe })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[link(name = "CoreVideo", kind = "framework")]
+    unsafe extern "C" {
+        fn CVPixelBufferCreate(allocator: *const c_void, width: usize, height: usize, format: u32, attrs: CFDictionaryRef, out: *mut *mut c_void) -> i32;
+        fn CVPixelBufferLockBaseAddress(pb: *mut c_void, flags: u64) -> i32;
+        fn CVPixelBufferUnlockBaseAddress(pb: *mut c_void, flags: u64) -> i32;
+        fn CVPixelBufferGetBaseAddress(pb: *mut c_void) -> *mut u8;
+        fn CVPixelBufferGetBytesPerRow(pb: *mut c_void) -> usize;
+        static kCVPixelBufferIOSurfacePropertiesKey: CFStringRef;
+    }
+
+    // The iPad mini's screen at the default quality step.
+    const W: usize = 1488;
+    const H: usize = 2200;
+    const FPS: i32 = 60;
+    const BITRATE: i32 = 10_000_000;
+
+    /// A page of small dark marks on white, like text: too much detail for one small frame.
+    fn text_like_image() -> *mut c_void {
+        unsafe {
+            let empty = cf_dict(&[], &[]);
+            let attrs = cf_dict(&[kCVPixelBufferIOSurfacePropertiesKey], &[empty]);
+            let mut pb: *mut c_void = ptr::null_mut();
+            assert_eq!(CVPixelBufferCreate(ptr::null(), W, H, u32::from_be_bytes(*b"BGRA"), attrs, &mut pb), 0);
+            CFRelease(attrs);
+            CFRelease(empty);
+            CVPixelBufferLockBaseAddress(pb, 0);
+            let (base, stride) = (CVPixelBufferGetBaseAddress(pb), CVPixelBufferGetBytesPerRow(pb));
+            for y in 0..H {
+                let row = std::slice::from_raw_parts_mut(base.add(y * stride), W * 4);
+                for x in 0..W {
+                    // One mark per 3x2 cell, on in about a third of the cells, in lines with gaps.
+                    let cell = (x / 3) as u32 * 2_654_435_761 ^ (y / 2) as u32 * 40_503;
+                    let dark = (y / 9) % 2 == 0 && cell.wrapping_mul(2_246_822_519) >> 24 < 85;
+                    let v = if dark { 30 } else { 245 };
+                    row[x * 4..x * 4 + 4].copy_from_slice(&[v, v, v, 255]);
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(pb, 0);
+            pb
+        }
+    }
+
+    fn next(rx: &mpsc::Receiver<EncodedFrame>) -> EncodedFrame {
+        rx.recv_timeout(Duration::from_secs(3)).expect("the encoder sent no frame")
+    }
+
+    /// None where this machine has no H.264 encoder to give (some CI runners): the test passes unrun.
+    fn started() -> Option<(Encoder, mpsc::Receiver<EncodedFrame>)> {
+        let (tx, rx) = mpsc::channel();
+        let enc = match Encoder::new(W as i32, H as i32, FPS, BITRATE, tx) {
+            Ok(enc) => enc,
+            Err(e) => {
+                eprintln!("skipped: no encoder here ({e})");
+                return None;
+            }
+        };
+        let image = text_like_image();
+        enc.encode(image, CMTime { value: 0, timescale: 1000, flags: 1, epoch: 0 }).expect("encode");
+        unsafe { CFRelease(image as CFTypeRef) };
+        Some((enc, rx))
+    }
+
+    #[test]
+    fn repeat_is_an_ordinary_frame_unless_a_keyframe_is_wanted() {
+        let Some((enc, rx)) = started() else { return };
+        assert!(next(&rx).keyframe, "the first frame is a keyframe");
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(enc.repeat(false).unwrap());
+        assert!(!next(&rx).keyframe, "a plain repeat must not be a keyframe");
+        // A keyframe asked for (PLI) just before a plain repeat is not lost.
+        enc.request_keyframe();
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(enc.repeat(false).unwrap());
+        assert!(next(&rx).keyframe, "a wanted keyframe rides on the next repeat");
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(enc.repeat(true).unwrap());
+        assert!(next(&rx).keyframe);
+        // A captured frame whose time is not after the last repeat's is still encoded.
+        let image = text_like_image();
+        enc.encode(image, CMTime { value: 0, timescale: 1000, flags: 1, epoch: 0 }).unwrap();
+        unsafe { CFRelease(image as CFTypeRef) };
+        assert!(!next(&rx).keyframe);
+    }
+
+    #[test]
+    fn a_failed_submit_keeps_the_keyframe_request() {
+        let Some((enc, rx)) = started() else { return };
+        next(&rx);
+        // An invalidated session refuses every frame.
+        unsafe { VTCompressionSessionInvalidate(enc.session) };
+        assert!(enc.repeat(false).is_err());
+        assert!(!enc.keyframe_wanted(), "a plain repeat that failed asks for nothing");
+        assert!(enc.repeat(true).is_err());
+        assert!(enc.keyframe_wanted(), "the keyframe that failed is still wanted");
+        let image = text_like_image();
+        assert!(enc.encode(image, CMTime { value: 9000, timescale: 1000, flags: 1, epoch: 0 }).is_err());
+        unsafe { CFRelease(image as CFTypeRef) };
+        assert!(enc.keyframe_wanted(), "also after a captured frame failed");
+    }
+
+    #[test]
+    fn a_still_screen_gets_no_keyframes_of_its_own() {
+        let Some((enc, rx)) = started() else { return };
+        next(&rx);
+        // More repeats than the old limit of one keyframe every 2 s of frames (120).
+        for i in 1..=150 {
+            std::thread::sleep(Duration::from_millis(5));
+            enc.repeat(false).unwrap();
+            assert!(!next(&rx).keyframe, "repeat {i} came out as a keyframe");
+        }
+    }
+
+    /// Measurement, not a check: how many bytes each repeat of a still picture carries.
+    /// Run: cargo test --release still_screen_sizes -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn still_screen_sizes() {
+        let Some((enc, rx)) = started() else { return };
+        let mut line = format!("keyframe {} B;", next(&rx).data.len());
+        for (gap_ms, count) in [(100u64, 15), (1000, 6)] {
+            line += &format!(" every {gap_ms} ms:");
+            for _ in 0..count {
+                std::thread::sleep(Duration::from_millis(gap_ms));
+                enc.repeat(false).unwrap();
+                let f = next(&rx);
+                line += &format!(" {}{}", f.data.len(), if f.keyframe { "K" } else { "" });
+            }
+        }
+        // A keyframe on a still screen (PLI), then repeats once a second only.
+        enc.repeat(true).unwrap();
+        line += &format!("\nkeyframe {} B; every 1000 ms:", next(&rx).data.len());
+        for _ in 0..8 {
+            std::thread::sleep(Duration::from_millis(1000));
+            enc.repeat(false).unwrap();
+            line += &format!(" {}", next(&rx).data.len());
+        }
+        println!("{line}");
+    }
+
+    /// Measurement: does the encoder add its own keyframe during a long still stretch, and
+    /// how long do the repeats after it stay big?
+    /// Run: cargo test --release still_screen_own_keyframes -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn still_screen_own_keyframes() {
+        let Some((enc, rx)) = started() else { return };
+        next(&rx);
+        let mut line = String::new();
+        for i in 1..=300 {
+            std::thread::sleep(Duration::from_millis(40));
+            enc.repeat(false).unwrap();
+            let f = next(&rx);
+            if f.keyframe || f.data.len() >= 2000 {
+                line += &format!(" #{i}:{}{}", f.data.len(), if f.keyframe { "K" } else { "" });
+            }
+        }
+        println!("repeats that were keyframes (K) or 2 kB and more:{line}");
+    }
 }

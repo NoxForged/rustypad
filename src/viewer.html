@@ -169,6 +169,12 @@ const BUSY_MSG = "RustyPad is open on another screen right now: another iPad, or
 // page stays put until the user asks for it back (no taking it straight back, in a loop).
 let movedAway = false;
 const MOVED_MSG = "RustyPad moved to another window or iPad.\n\nTwo screens are coming soon.";
+// The Mac said ("p 1") that macOS doesn't let RustyPad record the screen yet; "p 0" once it does.
+let waitingForPermission = false;
+const PERMISSION_MSG = "Your Mac needs to let RustyPad record the screen.\n\n" +
+  "On the Mac: System Settings → Privacy & Security → Screen & System Audio Recording → turn on RustyPad. " +
+  "If the Mac offers Quit & Reopen, choose it.\n\n" +
+  "Already on? In the RustyPad menu on the Mac, choose Reset Screen Recording Permission…, then allow it once.";
 const REJECTED_MSG = "Pairing key rejected, scan the QR code again.\nOn your Mac: RustyPad menu-bar icon → Pair a New iPad.";
 
 // The Mac sizes its virtual screen to exactly what this page can show, so there are no bars.
@@ -324,6 +330,7 @@ async function connectOnce() {
   // while the page quietly tries again (no flicker back to "Connecting…" every few seconds).
   const busyShown = busySince && Date.now() - busySince >= BUSY_QUIET_MS;
   if (!keyRejected && !busyShown) show("Connecting…");
+  waitingForPermission = false;
   const p = new RTCPeerConnection({ iceServers: [] });
   pc = p;
   p.addTransceiver("video", { direction: "recvonly" });
@@ -331,6 +338,15 @@ async function connectOnce() {
   dc = p.createDataChannel("input", { ordered: true });
   dc.onmessage = e => {
     if (e.data === "t 1" || e.data === "t 0") { allowTurn = e.data === "t 1"; fitRotation(); }
+    if (e.data === "p 1" && pc === p) { waitingForPermission = true; show(PERMISSION_MSG); }
+    if (e.data === "p 0" && pc === p && waitingForPermission) {
+      waitingForPermission = false;
+      // Already playing (permission came back mid-stream): frames resume on their own. Paused
+      // because Safari wants a tap before it plays: bring back that button.
+      if (!v.paused && v.readyState >= 2) statusEl.hidden = true;
+      else if (v.paused && v.srcObject) show("Ready.", true);
+      else show("Connecting…");
+    }
     // Another window or iPad with this id took the screen (only for this page's live connection).
     if (e.data === "r" && pc === p) {
       movedAway = true;

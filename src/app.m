@@ -8,9 +8,10 @@
 #import <Cocoa/Cocoa.h>
 #import <CoreImage/CoreImage.h>
 #import <ServiceManagement/ServiceManagement.h>
+#import <UserNotifications/UserNotifications.h>
 
 extern void rp_ctl(int cmd, int value);
-extern int rp_pair_url(char *buf, int cap);
+extern int rp_pair_url(int by_ip, char *buf, int cap);
 extern int rp_input_trusted(int prompt);
 extern void rp_screenshots_mac_only(int on);
 extern void rp_edge_mode(int mode);
@@ -18,7 +19,7 @@ extern uint32_t rp_ipad_display(void);
 extern void rp_screenshot(int ipad);
 
 enum { CTL_SHARING = 1, CTL_ORIENTATION, CTL_QUALITY, CTL_MIRROR, CTL_KEEP_DOCK, CTL_IDLE, CTL_DISCONNECT, CTL_TAP_CLICK, CTL_RESET_KEY };
-enum { ST_STOPPED = 0, ST_WAITING, ST_LIVE, ST_SLEEPING, ST_PORT_BUSY };
+enum { ST_STOPPED = 0, ST_WAITING, ST_LIVE, ST_SLEEPING, ST_PORT_BUSY, ST_NEEDS_PERMISSION };
 
 static NSString *const kSharing = @"sharing";
 static NSString *const kOrientation = @"orientation";   // 0 follow iPad, 1 portrait, 2 landscape
@@ -32,6 +33,8 @@ static NSString *const kHideIcon = @"hideMenuBarIcon";
 static NSString *const kLoginSetUp = @"loginItemSetUp";
 static NSString *const kShots = @"screenshots";         // 0 Mac screen only, 1 Mac and iPad screens
 static NSString *const kEdgeMode = @"screenEdge";       // 0 no barrier, 1 barrier at the bottom 20%
+static NSString *const kIconLive = @"iconWhenConnected"; // 0 color, 1 gray (matches the other menu-bar icons)
+static NSString *const kIconAway = @"iconWhenAway";      // 0 grayed out, 1 hidden while no iPad is connected
 
 // A QR code for `text`, sharp edges, about `side` points wide, on white.
 static NSImage *qr_image(NSString *text, CGFloat side) {
@@ -48,12 +51,16 @@ static NSImage *qr_image(NSString *text, CGFloat side) {
     return img;
 }
 
-@interface RPApp : NSObject <NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate>
+@interface RPApp : NSObject <NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate, UNUserNotificationCenterDelegate>
 @property(strong) NSStatusItem *item;
 @property(strong) NSImage *monoIcon;
 @property(strong) NSImage *liveIcon;
 @property(strong) NSWindow *pairWindow;
 @property int state;
+@property BOOL peek; // show the icon even though "Hidden" says not to, until the iPad next connects
+@property BOOL pairByIP; // the pairing window shows the address link (network blocks Bonjour)
+@property BOOL networkHint; // the Mac changed networks and the iPad has not come back
+@property BOOL translocated; // macOS runs a temporary copy: the app was never moved out of Downloads
 @end
 
 @implementation RPApp
@@ -64,12 +71,31 @@ static NSImage *qr_image(NSString *text, CGFloat side) {
     [self.d registerDefaults:@{
         kSharing : @YES, kOrientation : @0, kQuality : @0, kMirror : @NO, kKeepDock : @YES,
         kIdle : @0, kDisconnect : @0, kTapClick : @NO, kHideIcon : @NO, kLoginSetUp : @NO,
-        kShots : @0, kEdgeMode : @0,
+        kShots : @0, kEdgeMode : @0, kIconLive : @0, kIconAway : @0,
     }];
+
+    // A downloaded app opened before it was moved out of Downloads runs from a temporary,
+    // read-only copy (App Translocation). It works, but Start at Login would point at that copy.
+    self.translocated = [NSBundle.mainBundle.bundlePath containsString:@"/AppTranslocation/"];
+    if (self.translocated) {
+        fprintf(stderr, "running from a temporary copy (not moved to Applications yet)\n");
+        NSAlert *a = [NSAlert new];
+        a.messageText = @"Move RustyPad to Applications";
+        a.informativeText = @"RustyPad is still in your Downloads folder, so macOS is running a temporary copy of it. "
+                            @"Quit, drag RustyPad into the Applications folder in Finder, and open it from there. "
+                            @"Until then it works, but it can't start at login.";
+        [a addButtonWithTitle:@"Quit"];
+        [a addButtonWithTitle:@"Keep Running"];
+        [NSApp activateIgnoringOtherApps:YES];
+        if ([a runModal] == NSAlertFirstButtonReturn) {
+            [NSApp terminate:nil];
+            return;
+        }
+    }
 
     NSImage *mark = [NSImage imageNamed:@"menubar"];
     if (mark) {
-        mark.size = NSMakeSize(26, 13);
+        mark.size = NSMakeSize(22, 13);
         self.liveIcon = mark;
         self.monoIcon = [mark copy];
         self.monoIcon.template = YES;
@@ -80,13 +106,13 @@ static NSImage *qr_image(NSString *text, CGFloat side) {
     menu.delegate = self;
     menu.autoenablesItems = NO;
     self.item.menu = menu;
-    self.item.visible = ![self.d boolForKey:kHideIcon];
     self.state = ST_STOPPED;
-    [self updateIcon];
+    [self updateIcon]; // also decides whether the icon is visible
 
     // Start at login is on by default: register once, then leave it to the user
-    // (this menu or System Settings → General → Login Items).
-    if (![self.d boolForKey:kLoginSetUp]) {
+    // (this menu or System Settings → General → Login Items). Not from a temporary copy: it is
+    // registered on the first launch after the app is moved to Applications.
+    if (!self.translocated && ![self.d boolForKey:kLoginSetUp]) {
         NSError *err = nil;
         if (![SMAppService.mainAppService registerAndReturnError:&err])
             fprintf(stderr, "login item: %s\n", err.localizedDescription.UTF8String);
@@ -110,11 +136,33 @@ static NSImage *qr_image(NSString *text, CGFloat side) {
     rp_ctl(CTL_SHARING, [self.d boolForKey:kSharing]);
 }
 
-// Opening RustyPad again (Finder, Spotlight, Dock) brings a hidden icon back.
+// Opening RustyPad again (Finder, Spotlight, Dock) brings a hidden icon back. An icon hidden
+// only because no iPad is connected comes back until the iPad next connects.
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)visible {
     [self.d setBool:NO forKey:kHideIcon];
-    self.item.visible = YES;
+    self.peek = YES;
+    [self updateIcon];
     return NO;
+}
+
+// Set before launch finishes, so a click on a notification from before a relaunch arrives.
+- (void)applicationWillFinishLaunching:(NSNotification *)note {
+    if (NSBundle.mainBundle.bundleIdentifier) UNUserNotificationCenter.currentNotificationCenter.delegate = self;
+}
+
+// Show the notification even while RustyPad is the active app (its pairing window open).
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center
+       willPresentNotification:(UNNotification *)notification
+         withCompletionHandler:(void (^)(UNNotificationPresentationOptions))done {
+    done(UNNotificationPresentationOptionBanner);
+}
+
+// Clicking the "iPad didn't reconnect" notification opens the pairing code.
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center
+    didReceiveNotificationResponse:(UNNotificationResponse *)response
+             withCompletionHandler:(void (^)(void))done {
+    dispatch_async(dispatch_get_main_queue(), ^{ [self pair:nil]; });
+    done();
 }
 
 - (void)setStateValue:(int)st {
@@ -123,9 +171,18 @@ static NSImage *qr_image(NSString *text, CGFloat side) {
     if (st == ST_LIVE && self.pairWindow.isVisible) [self.pairWindow close];
 }
 
+// Connected: the color icon, or the gray one that matches the other menu-bar icons.
+// Not connected: the gray icon dimmed, or (setting "Hidden") no icon while RustyPad waits or
+// sleeps. Sharing off and a busy port still show the dimmed icon, since they need the menu.
 - (void)updateIcon {
     BOOL live = self.state == ST_LIVE;
-    if (self.monoIcon) self.item.button.image = live ? self.liveIcon : self.monoIcon;
+    if (live) self.peek = NO;
+    if (self.monoIcon)
+        self.item.button.image = (live && [self.d integerForKey:kIconLive] == 0) ? self.liveIcon : self.monoIcon;
+    self.item.button.appearsDisabled = !live;
+    BOOL away = self.state == ST_WAITING || self.state == ST_SLEEPING;
+    BOOL hideAway = away && [self.d integerForKey:kIconAway] == 1 && !self.peek;
+    self.item.visible = ![self.d boolForKey:kHideIcon] && !hideAway;
     self.item.button.toolTip = [@"RustyPad — " stringByAppendingString:[self statusText]];
 }
 
@@ -135,6 +192,7 @@ static NSImage *qr_image(NSString *text, CGFloat side) {
         case ST_WAITING: return @"Waiting for the iPad";
         case ST_SLEEPING: return @"Sleeping — open RustyPad on the iPad to wake";
         case ST_PORT_BUSY: return @"Can't share: port 8765 is used by another app";
+        case ST_NEEDS_PERMISSION: return @"Needs Screen Recording permission";
         default: return @"Sharing is off";
     }
 }
@@ -200,6 +258,12 @@ static NSImage *qr_image(NSString *text, CGFloat side) {
     NSMenuItem *status = [[NSMenuItem alloc] initWithTitle:[self statusText] action:nil keyEquivalent:@""];
     status.enabled = NO;
     [menu addItem:status];
+    if (self.networkHint)
+        [self add:menu title:@"iPad Didn\u2019t Reconnect After a Network Change: Show Pairing Code\u2026" action:@selector(pair:)];
+    if (self.state == ST_NEEDS_PERMISSION) {
+        [self add:menu title:@"Allow Screen Recording…" action:@selector(openScreenRecording:)];
+        [self add:menu title:@"Reset Screen Recording Permission…" action:@selector(resetScreenRecording:)];
+    }
     BOOL sharing = [self.d boolForKey:kSharing];
     [self add:menu title:(sharing ? @"Stop Sharing" : @"Start Sharing") action:@selector(toggleSharing:)];
     [self add:menu title:@"Pair a New iPad…" action:@selector(pair:)];
@@ -226,13 +290,21 @@ static NSImage *qr_image(NSString *text, CGFloat side) {
     ipadShot.enabled = rp_ipad_display() != 0;
     [menu addItem:NSMenuItem.separatorItem];
 
-    [self check:menu title:@"Start at Login" action:@selector(toggleLogin:)
-             on:SMAppService.mainAppService.status == SMAppServiceStatusEnabled];
+    NSMenuItem *login = [self check:menu title:@"Start at Login" action:@selector(toggleLogin:)
+                                 on:SMAppService.mainAppService.status == SMAppServiceStatusEnabled];
+    if (self.translocated) {
+        login.enabled = NO;
+        login.toolTip = @"Move RustyPad to the Applications folder first.";
+    }
     [self choices:menu title:@"After 10 Minutes with No iPad" items:@[ @"Sleep", @"Quit", @"Never Stop" ]
               key:kIdle action:@selector(setIdle:)];
     [self choices:menu title:@"When the iPad Disconnects"
             items:@[ @"Remove the Screen Right Away", @"Keep the Screen for 2 Minutes" ]
               key:kDisconnect action:@selector(setDisconnect:)];
+    [self choices:menu title:@"Icon When Connected" items:@[ @"Color", @"Gray" ]
+              key:kIconLive action:@selector(setIconLive:)];
+    [self choices:menu title:@"Icon When Not Connected" items:@[ @"Grayed Out", @"Hidden" ]
+              key:kIconAway action:@selector(setIconAway:)];
     [self add:menu title:@"Hide Menu-Bar Icon…" action:@selector(hideIcon:)];
     [menu addItem:NSMenuItem.separatorItem];
     NSMenuItem *quit = [[NSMenuItem alloc] initWithTitle:@"Quit RustyPad" action:@selector(terminate:) keyEquivalent:@"q"];
@@ -307,6 +379,45 @@ static NSImage *qr_image(NSString *text, CGFloat side) {
     rp_edge_mode((int)i.tag);
 }
 
+// Privacy & Security → Screen & System Audio Recording, where RustyPad is switched on.
+- (void)openScreenRecording:(id)sender {
+    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"]];
+}
+
+// For permission that belongs to an older copy of RustyPad (each update of the ad hoc signed
+// download is a new app to macOS): turning it off and on may not help, but clearing RustyPad's
+// own entry and reopening makes macOS ask again for this copy.
+- (void)resetScreenRecording:(id)sender {
+    NSString *bid = NSBundle.mainBundle.bundleIdentifier;
+    if (!bid) return;
+    NSAlert *a = [NSAlert new];
+    a.messageText = @"Reset Screen Recording permission?";
+    a.informativeText = @"Use this when RustyPad is turned on under Screen & System Audio Recording but still can't "
+                        @"record, for example after an update. RustyPad clears only its own entry there and reopens. "
+                        @"Then allow it once when macOS asks.";
+    [a addButtonWithTitle:@"Reset and Reopen"];
+    [a addButtonWithTitle:@"Cancel"];
+    [NSApp activateIgnoringOtherApps:YES];
+    if ([a runModal] != NSAlertFirstButtonReturn) return;
+    NSError *err = nil;
+    NSTask *t = [NSTask launchedTaskWithExecutableURL:[NSURL fileURLWithPath:@"/usr/bin/tccutil"]
+                                            arguments:@[ @"reset", @"ScreenCapture", bid ]
+                                                error:&err
+                                   terminationHandler:nil];
+    if (!t) {
+        fprintf(stderr, "screen recording: reset failed: %s\n", err.localizedDescription.UTF8String);
+        return;
+    }
+    [t waitUntilExit];
+    fprintf(stderr, "screen recording: reset (tccutil exit %d); reopening\n", t.terminationStatus);
+    // Reopen this same copy a moment after it quits.
+    [NSTask launchedTaskWithExecutableURL:[NSURL fileURLWithPath:@"/bin/sh"]
+                                arguments:@[ @"-c", @"sleep 1; exec /usr/bin/open \"$0\"", NSBundle.mainBundle.bundlePath ]
+                                    error:nil
+                       terminationHandler:nil];
+    [NSApp terminate:nil];
+}
+
 // Arrangement lives in System Settings → Displays (the Arrange… button).
 - (void)openDisplays:(id)sender {
     [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.Displays-Settings.extension"]];
@@ -352,17 +463,53 @@ static NSImage *qr_image(NSString *text, CGFloat side) {
     [NSApp activateIgnoringOtherApps:YES];
     if ([a runModal] != NSAlertFirstButtonReturn) return;
     [self.d setBool:YES forKey:kHideIcon];
-    self.item.visible = NO;
+    [self updateIcon];
+}
+
+- (void)setIconLive:(NSMenuItem *)i {
+    [self.d setInteger:i.tag forKey:kIconLive];
+    [self updateIcon];
+}
+
+// "Hidden" takes effect from the next time the iPad leaves, so the icon never vanishes
+// right under the pointer.
+- (void)setIconAway:(NSMenuItem *)i {
+    if (i.tag == 1 && [self.d integerForKey:kIconAway] != 1) {
+        NSAlert *a = [NSAlert new];
+        a.messageText = @"Hide the icon while no iPad is connected?";
+        a.informativeText = @"It comes back when the iPad connects. To get the menu without the iPad, "
+                            @"open RustyPad again from Finder or Spotlight.";
+        [a addButtonWithTitle:@"Hide When Not Connected"];
+        [a addButtonWithTitle:@"Cancel"];
+        [NSApp activateIgnoringOtherApps:YES];
+        if ([a runModal] != NSAlertFirstButtonReturn) return;
+        self.peek = YES;
+    }
+    [self.d setInteger:i.tag forKey:kIconAway];
+    [self updateIcon];
 }
 
 // Show the pairing link as a QR code. Scanning it once with the iPad's Camera
 // opens the page with the key; the page keeps the key from then on.
 - (void)pair:(id)sender {
+    self.pairByIP = NO;
+    [self showPair];
+}
+
+// The pairing window's button: switch between the Mac's name and its current address.
+- (void)togglePairHost:(id)sender {
+    self.pairByIP = !self.pairByIP;
+    [self showPair];
+}
+
+- (void)showPair {
     if (![self.d boolForKey:kSharing]) [self setSharing:YES];
     char buf[256];
-    int n = rp_pair_url(buf, sizeof buf);
+    int n = rp_pair_url(self.pairByIP, buf, sizeof buf);
     NSString *url = n > 0 ? [[NSString alloc] initWithBytes:buf length:(NSUInteger)n encoding:NSUTF8StringEncoding] : nil;
     memset(buf, 0, sizeof buf);
+    NSString *host = url ? [NSURL URLWithString:url].host : nil;
+    BOOL byName = [host hasSuffix:@".local"];
     if (!url) {
         NSAlert *a = [NSAlert new];
         a.messageText = @"No network";
@@ -405,11 +552,30 @@ static NSImage *qr_image(NSString *text, CGFloat side) {
         @"Two screens are coming soon.\n\n"
         @"RustyPad collects no data: no account, no tracking, no analytics, nothing leaves your network."];
     t.alignment = NSTextAlignmentLeft;
+
+    // Which name the link uses, and the way out when the network blocks Bonjour names.
+    NSString *how = byName
+        ? [NSString stringWithFormat:@"The link uses this Mac\u2019s name, %@, so the iPad finds it again on any Wi-Fi or hotspot.", host]
+        : [NSString stringWithFormat:@"The link uses this Mac\u2019s current address, %@: pair again after this Mac changes networks.", host];
+    NSTextField *hl = [NSTextField wrappingLabelWithString:how];
+    hl.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
+    hl.textColor = NSColor.secondaryLabelColor;
+    NSButton *b = [NSButton buttonWithTitle:(byName ? @"iPad Can\u2019t Open It? Use the Address" : @"Use the Mac\u2019s Name")
+                                     target:self action:@selector(togglePairHost:)];
+    [b sizeToFit];
+    b.hidden = !byName && !self.pairByIP; // no Bonjour name at all: nothing to switch to
+
     // Sized to its text, with the code above it, so no line is ever cut off.
     CGFloat th = ceil([t.cell cellSizeForBounds:NSMakeRect(0, 0, 292, CGFLOAT_MAX)].height);
-    t.frame = NSMakeRect(24, 14, 292, th);
+    CGFloat hh = ceil([hl.cell cellSizeForBounds:NSMakeRect(0, 0, 292, CGFLOAT_MAX)].height);
+    CGFloat bh = b.hidden ? 0 : b.frame.size.height + 8;
+    b.frame = NSMakeRect((340 - b.frame.size.width) / 2, 14, b.frame.size.width, b.frame.size.height);
+    hl.frame = NSMakeRect(24, 14 + bh, 292, hh);
+    t.frame = NSMakeRect(24, 14 + bh + hh + 12, 292, th);
     [c addSubview:t];
-    CGFloat tileY = 14 + th + 10;
+    [c addSubview:hl];
+    [c addSubview:b];
+    CGFloat tileY = 14 + bh + hh + 12 + th + 10;
     tile.frame = NSMakeRect(40, tileY, 260, 260);
     [w setContentSize:NSMakeSize(340, tileY + 260 + 20)];
 
@@ -426,6 +592,33 @@ static RPApp *g_app = nil;
 // Core → menu: an iPad just connected (closes the pairing window).
 void rp_app_viewer_joined(void) {
     dispatch_async(dispatch_get_main_queue(), ^{ [g_app.pairWindow close]; });
+}
+
+// Core → menu: the Mac changed networks and the iPad that was watching has not come back
+// (on = 1), or an iPad is watching again (on = 0). Shows the icon and a menu item that opens
+// the pairing code, and posts one notification if macOS allows it. A no-op without the app.
+void rp_app_network_hint(int on) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!g_app) return;
+        g_app.networkHint = on != 0;
+        if (on) g_app.peek = YES;
+        [g_app updateIcon];
+        if (!NSBundle.mainBundle.bundleIdentifier) return; // no notifications outside the app bundle
+        UNUserNotificationCenter *nc = UNUserNotificationCenter.currentNotificationCenter;
+        if (!on) {
+            [nc removeDeliveredNotificationsWithIdentifiers:@[ @"network-hint" ]];
+            return;
+        }
+        [nc requestAuthorizationWithOptions:UNAuthorizationOptionAlert
+                          completionHandler:^(BOOL granted, NSError *__unused err) {
+            if (!granted) return;
+            UNMutableNotificationContent *m = [UNMutableNotificationContent new];
+            m.title = @"iPad didn\u2019t reconnect";
+            m.body = @"This Mac changed networks and the iPad hasn\u2019t found it. Click to show a new pairing code.";
+            [nc addNotificationRequest:[UNNotificationRequest requestWithIdentifier:@"network-hint" content:m trigger:nil]
+                 withCompletionHandler:nil];
+        }];
+    });
 }
 
 // Core → menu: the state changed. Safe from any thread; a no-op without the app.

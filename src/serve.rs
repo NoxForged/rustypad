@@ -49,6 +49,117 @@ const QUALITY: [(i32, i32); 5] = [(60, 10_000_000), (45, 9_000_000), (30, 8_000_
 const REMOVE_DEBOUNCE: Duration = Duration::from_secs(5);
 const KEEP_SCREEN: Duration = Duration::from_secs(120);
 const IDLE_LIMIT: Duration = Duration::from_secs(600);
+/// A failed capture start is tried again after 1 s, then 2, 4 … up to this.
+const MAX_CAPTURE_BACKOFF: Duration = Duration::from_secs(30);
+
+/// Screen Recording permission, without nagging. macOS shows its permission prompt each time
+/// ScreenCaptureKit is asked while permission is missing (or was given to a differently signed
+/// copy, as after every update of the ad hoc signed download), so asking every second made the
+/// prompt come back after every click. While permission is missing, ScreenCaptureKit is asked at
+/// most once, plus once per user action (sharing turned on, a quality or mirror change);
+/// otherwise the silent CGPreflightScreenCaptureAccess is polled until it says yes.
+#[derive(Default)]
+struct PermGate {
+    ok: bool,
+    probed: bool,
+    /// Preflight said no while capture worked: don't trust it again this run.
+    preflight_lied: bool,
+    /// Missing permission was seen (a refused probe or capture). The Mac shows it even with no iPad.
+    missing: bool,
+    /// ScreenCaptureKit refused although preflight said yes, so preflight can't show when that
+    /// changes: only a user action (`rearm`) or reopening RustyPad tries again.
+    wait_for_user: bool,
+    checked_at: Option<Instant>,
+}
+
+impl PermGate {
+    const POLL: Duration = Duration::from_secs(2);
+
+    /// May capture be tried now? `preflight` never shows anything; `probe` asks
+    /// ScreenCaptureKit and may show macOS's prompt.
+    fn allowed(&mut self, now: Instant, preflight: impl Fn() -> bool, probe: impl FnOnce() -> bool) -> bool {
+        if self.ok || self.preflight_lied {
+            return true;
+        }
+        if self.wait_for_user || self.checked_at.is_some_and(|t| now.duration_since(t) < Self::POLL) {
+            return false;
+        }
+        self.checked_at = Some(now);
+        if preflight() {
+            self.ok = true;
+            self.missing = false;
+            return true;
+        }
+        if !self.probed {
+            self.probed = true;
+            if probe() {
+                self.ok = true;
+                self.preflight_lied = true;
+                self.missing = false;
+                return true;
+            }
+        }
+        self.missing = true;
+        false
+    }
+
+    /// With no iPad connected: notice permission arriving, silently, so the Mac stops saying it's missing.
+    fn idle_check(&mut self, now: Instant, preflight: impl Fn() -> bool) {
+        if !self.missing || self.wait_for_user || self.checked_at.is_some_and(|t| now.duration_since(t) < Self::POLL) {
+            return;
+        }
+        self.checked_at = Some(now);
+        if preflight() {
+            self.missing = false;
+        }
+    }
+
+    /// Capture started.
+    fn worked(&mut self, preflight: impl Fn() -> bool) {
+        self.ok = true;
+        self.missing = false;
+        self.wait_for_user = false;
+        if !preflight() {
+            self.preflight_lied = true;
+        }
+    }
+
+    /// Capture failed; `refused` = the error says macOS declined it (TCC). True when missing
+    /// permission is why: then wait for it, don't retry. The failed start already asked
+    /// ScreenCaptureKit, so it counts as the one probe.
+    fn failed(&mut self, now: Instant, refused: bool, preflight: impl Fn() -> bool) -> bool {
+        let pre = preflight();
+        if !refused && (self.preflight_lied || pre) {
+            return false;
+        }
+        self.ok = false;
+        self.preflight_lied = false;
+        self.probed = true;
+        self.missing = true;
+        self.wait_for_user = pre;
+        self.checked_at = Some(now);
+        true
+    }
+
+    /// The user did something (sharing on, a setting that restarts capture): allow one more ask.
+    fn rearm(&mut self) {
+        if !self.ok {
+            self.probed = false;
+            self.wait_for_user = false;
+            self.checked_at = None;
+        }
+    }
+}
+
+/// ScreenCaptureKit's refusal reads "… The user declined TCCs for application, window, display capture".
+fn refused_by_macos(e: &dyn std::fmt::Display) -> bool {
+    let m = e.to_string();
+    m.contains("TCC") || m.contains("declined")
+}
+
+fn screen_recording_allowed() -> bool {
+    unsafe { CGPreflightScreenCaptureAccess() }
+}
 
 enum CaptureCmd {
     /// Something changed (viewer count, sharing, a setting): re-check the state.
@@ -88,6 +199,8 @@ enum AppState {
     Sleeping = 3,
     /// Sharing is on but the port is taken by another app.
     PortBusy = 4,
+    /// An iPad is connected but macOS doesn't let RustyPad record the screen yet.
+    NeedsPermission = 5,
 }
 
 struct Shared {
@@ -101,6 +214,8 @@ struct Shared {
     sharing: tokio::sync::watch::Sender<bool>,
     /// True when the page should turn the picture (Orientation forced, not mirroring).
     turn: tokio::sync::watch::Sender<bool>,
+    /// True while an iPad waits for Screen Recording permission: the page says what to do.
+    needs_permission: tokio::sync::watch::Sender<bool>,
     /// Bumped to disconnect every viewer (Stop sharing).
     kick: tokio::sync::watch::Sender<u64>,
     /// One permit per WebRTC connection, from offer to goodbye.
@@ -127,6 +242,9 @@ struct Shared {
     /// The page whose watching connection just ended on its own (Wi-Fi blip, iPad asleep), and
     /// when: for RESERVE_FOR the screen stays that page's, so it gets it back first.
     screen_reserved: std::sync::Mutex<Option<(String, Instant)>>,
+    /// Counts iPads that started watching, so the network watcher can tell whether one came
+    /// back after the Mac changed networks.
+    joins: AtomicU64,
 }
 
 impl Shared {
@@ -239,13 +357,20 @@ pub extern "C" fn rp_ctl(cmd: i32, value: i32) {
 }
 
 /// The pairing link (with the key) for the QR window. Returns its length, or -1.
+/// The link names the Mac by its Bonjour name (Name.local), so the iPad's saved home-screen
+/// app keeps finding the Mac after it changes networks. `by_ip` != 0 (or no Bonjour name)
+/// uses the Mac's current address instead, for networks that block Bonjour.
 /// The caller wipes the buffer after use; the link is never logged.
 #[unsafe(no_mangle)]
-pub extern "C" fn rp_pair_url(buf: *mut u8, cap: i32) -> i32 {
+pub extern "C" fn rp_pair_url(by_ip: i32, buf: *mut u8, cap: i32) -> i32 {
     let Some(s) = CTL.get() else { return -1 };
+    // No address means no network: the iPad can't reach the Mac by any name.
     let Ok(ip) = lan_ip() else { return -1 };
-    // The key goes in the fragment (#k=): browsers never send it in a request.
-    let url = format!("http://{ip}:{}/#k={}", s.port, s.key.read().unwrap());
+    let host = match (by_ip, bonjour_host()) {
+        (0, Some(name)) => name,
+        _ => ip.to_string(),
+    };
+    let url = pair_link(&host, s.port, &s.key.read().unwrap());
     if buf.is_null() || url.len() >= cap.max(0) as usize {
         return -1;
     }
@@ -396,6 +521,18 @@ const STILL_SCREEN_AFTER: Duration = Duration::from_millis(100);
 
 /// At most one requested keyframe per this long (a keyframe is several times a normal frame).
 const KEYFRAME_REQUEST_GAP: Duration = Duration::from_millis(500);
+
+/// A viewer still without its keyframe after this long asks for it again.
+const KEYFRAME_RETRY: Duration = Duration::from_secs(1);
+
+/// A still screen delivers no frames, so the last one is sent again as an ordinary frame.
+/// Often at first: each repeat sharpens the picture, and it takes about a second of them
+/// (measured: encoder::tests::still_screen_sizes; once a second alone did not sharpen a
+/// keyframe). Then once a second, because an iPad that gets nothing for 3 s asks for a
+/// keyframe, and a keyframe is a coarse picture.
+const STILL_SHARPEN_FOR: Duration = Duration::from_secs(5);
+const STILL_SHARPEN_GAP: Duration = Duration::from_millis(100);
+const STILL_HEARTBEAT: Duration = Duration::from_secs(1);
 
 // ── key ──────────────────────────────────────────────────────────────────────
 
@@ -585,6 +722,147 @@ impl Drop for StatsToken {
     }
 }
 
+/// The pairing link. The key goes in the fragment (#k=): browsers never send it in a request.
+fn pair_link(host: &str, port: u16, key: &str) -> String {
+    format!("http://{host}:{port}/#k={key}")
+}
+
+/// A Bonjour local host name is used in a link only if it is one plain DNS label.
+fn bonjour_label(name: &str) -> Option<&str> {
+    let ok = (1..=63).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !name.starts_with('-')
+        && !name.ends_with('-');
+    ok.then_some(name)
+}
+
+/// The Mac's Bonjour name ("Name.local", System Settings → General → Sharing → Local
+/// hostname). iPads on the same network find it with multicast DNS whatever address the Mac
+/// has, so a link that uses it survives moving between Wi-Fi networks and hotspots.
+fn bonjour_host() -> Option<String> {
+    use std::ffi::{c_char, c_void};
+    #[link(name = "SystemConfiguration", kind = "framework")]
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn SCDynamicStoreCopyLocalHostName(store: *const c_void) -> *const c_void;
+        fn CFStringGetCString(s: *const c_void, buf: *mut c_char, size: isize, encoding: u32) -> u8;
+        fn CFRelease(cf: *const c_void);
+    }
+    const UTF8: u32 = 0x0800_0100; // kCFStringEncodingUTF8
+    let mut buf = [0 as c_char; 256];
+    let ok = unsafe {
+        let s = SCDynamicStoreCopyLocalHostName(std::ptr::null());
+        if s.is_null() {
+            return None;
+        }
+        let ok = CFStringGetCString(s, buf.as_mut_ptr(), buf.len() as isize, UTF8);
+        CFRelease(s);
+        ok != 0
+    };
+    if !ok {
+        return None;
+    }
+    let name = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }.to_str().ok()?;
+    bonjour_label(name).map(|n| format!("{n}.local"))
+}
+
+/// The address the video goes out on: the one the iPad's request arrived on, if that is a
+/// private IPv4 address (the page may have found the Mac by name on any of its interfaces),
+/// else the routed LAN address.
+fn ice_ip(local: Option<std::net::IpAddr>) -> std::io::Result<std::net::IpAddr> {
+    match local {
+        Some(std::net::IpAddr::V4(v4)) if v4.is_private() => Ok(std::net::IpAddr::V4(v4)),
+        _ => lan_ip(),
+    }
+}
+
+/// How long an iPad that was watching gets to come back by itself after the Mac's address
+/// changes, before the menu says so.
+const NETWORK_RETURN: Duration = Duration::from_secs(60);
+/// An iPad that watched this recently before the change counts as one that should come back.
+const NETWORK_RECENT: Duration = Duration::from_secs(120);
+
+/// After the Mac's address changed at `changed`: the iPad is overdue if none joined since.
+fn network_hint_due(changed: Instant, joins_then: u64, joins_now: u64, now: Instant) -> bool {
+    joins_now == joins_then && now.duration_since(changed) >= NETWORK_RETURN
+}
+
+/// Watches the Mac's address. A paired iPad finds the Mac again by its Bonjour name; if one
+/// that was watching hasn't come back a minute after a network change (a network that blocks
+/// Bonjour), the menu offers a fresh pairing code.
+async fn watch_network(shared: Arc<Shared>) {
+    let mut last = lan_ip().ok();
+    // macOS renames the Mac (Name-2.local) when another device answers to its name: links
+    // saved with the old name then reach nobody, so a name change counts like a new network.
+    let mut last_name = bonjour_host();
+    let mut seen: Option<Instant> = None; // last time an iPad was watching
+    let mut pending: Option<(Instant, u64)> = None; // address changed with an iPad recently on
+    let mut hinted = false;
+    // The hint up is for a rename: a watching iPad doesn't clear it, an iPad that joins after
+    // the rename does (it can only have come through a new link: the old name is dead).
+    let mut renamed: Option<u64> = None;
+    loop {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let now = Instant::now();
+        let joins = shared.joins.load(Ordering::SeqCst);
+        let watching = shared.viewers.load(Ordering::SeqCst) > 0;
+        if watching {
+            seen = Some(now);
+        }
+        let name = bonjour_host();
+        let mut changed = false;
+        if name.is_some() && name != last_name {
+            eprintln!(
+                "bonjour name changed to {}: iPads saved with the old name must pair again",
+                name.as_deref().unwrap_or("")
+            );
+            // A saved link with the old name is dead whether or not an iPad is watching now:
+            // say so at once, and keep saying it until an iPad joins again (a watching one doesn't
+            // count). Rare miss: a page that still reaches the old name (iPad DNS cache) clears it.
+            if last_name.is_some() {
+                renamed = Some(joins);
+                hinted = true;
+                pending = None;
+                unsafe { rp_app_network_hint(1) };
+            }
+            last_name = name.clone();
+        }
+        if let Ok(ip) = lan_ip() {
+            if last.is_some_and(|old| old != ip) {
+                eprintln!(
+                    "network changed: this Mac is now {ip}; paired iPads reconnect through {}",
+                    name.as_deref().unwrap_or("(no Bonjour name: pair again)")
+                );
+                changed = true;
+            }
+            last = Some(ip);
+        }
+        if changed && seen.is_some_and(|t| now.duration_since(t) < NETWORK_RECENT) {
+            pending = Some((now, joins));
+        }
+        if let Some((changed, joins_then)) = pending {
+            if joins != joins_then {
+                pending = None; // an iPad came back by itself
+            } else if network_hint_due(changed, joins_then, joins, now) {
+                pending = None;
+                // Still watching a minute later: the iPad never lost the Mac (a VPN came up).
+                if !watching {
+                    hinted = true;
+                    eprintln!("network changed: the iPad has not come back; the menu offers a new pairing code");
+                    unsafe { rp_app_network_hint(1) };
+                }
+            }
+        }
+        if renamed.is_some_and(|j| joins != j) {
+            renamed = None;
+        }
+        if hinted && watching && renamed.is_none() {
+            hinted = false;
+            unsafe { rp_app_network_hint(0) };
+        }
+    }
+}
+
 /// The Mac's LAN address: the interface the OS would route outbound traffic through.
 /// Connecting a UDP socket sends no packet.
 fn lan_ip() -> std::io::Result<std::net::IpAddr> {
@@ -737,6 +1015,8 @@ fn capture_thread(rx: mpsc::Receiver<CaptureCmd>, shared: Arc<Shared>, fixed_dis
     let mut refused: Option<(u32, u32)> = None;
     let mut last_resize: Option<Instant> = None;
     let mut retry_at: Option<Instant> = None;
+    let mut backoff = Duration::from_secs(1);
+    let mut perm = PermGate::default();
     let mut no_viewer_since = Instant::now();
     let mut was_sharing = false;
     let mut sleeping = false;
@@ -789,11 +1069,15 @@ fn capture_thread(rx: mpsc::Receiver<CaptureCmd>, shared: Arc<Shared>, fixed_dis
             eprintln!("virtual display: ended by macOS; making a new one");
             stop(&mut active, &shared);
             remove_display(&mut vd, &shared);
+            // Make it again now, not after a capture backoff meant for the old screen.
+            retry_at = None;
+            backoff = Duration::from_secs(1);
         }
 
         let sharing = *shared.sharing.borrow();
         if sharing && !was_sharing {
             no_viewer_since = Instant::now();
+            perm.rearm();
         }
         // A new "after 10 minutes" choice counts from now, and wakes a sleeping app.
         let idle_now = s.idle.load(Ordering::SeqCst);
@@ -808,9 +1092,35 @@ fn capture_thread(rx: mpsc::Receiver<CaptureCmd>, shared: Arc<Shared>, fixed_dis
         if restart {
             stop(&mut active, &shared);
             retry_at = None;
+            perm.rearm();
         }
 
-        if want {
+        // Without Screen Recording permission there is nothing to show: no extra screen and no
+        // capture attempts (each one would bring macOS's prompt back), just wait for permission.
+        let allowed = want && perm.allowed(Instant::now(), screen_recording_allowed, || SCShareableContent::get().is_ok());
+        if !want {
+            perm.idle_check(Instant::now(), screen_recording_allowed);
+        }
+        let waiting_for_permission = want && !allowed;
+        if shared.needs_permission.send_if_modified(|v| std::mem::replace(v, waiting_for_permission) != waiting_for_permission) {
+            eprintln!("{}", if waiting_for_permission {
+                "screen recording: not allowed yet; waiting for it without asking again \
+                 (System Settings → Privacy & Security → Screen & System Audio Recording)"
+            } else if allowed {
+                "screen recording: allowed"
+            } else {
+                "screen recording: no iPad waiting any more"
+            });
+        }
+
+        if waiting_for_permission {
+            sleeping = false;
+            no_viewer_since = Instant::now();
+            stop(&mut active, &shared);
+            remove_display(&mut vd, &shared);
+            retry_at = None;
+            backoff = Duration::from_secs(1);
+        } else if want {
             sleeping = false;
             no_viewer_since = Instant::now();
             if mirror {
@@ -878,10 +1188,17 @@ fn capture_thread(rx: mpsc::Receiver<CaptureCmd>, shared: Arc<Shared>, fixed_dis
                             shared.shown_display.store(target, Ordering::SeqCst);
                             active = Some(a);
                             retry_at = None;
+                            backoff = Duration::from_secs(1);
+                            perm.worked(screen_recording_allowed);
                         }
                         Err(e) => {
-                            eprintln!("capture error: {e} (retrying in 1 s)");
-                            retry_at = Some(Instant::now() + Duration::from_secs(1));
+                            if perm.failed(Instant::now(), refused_by_macos(&e), screen_recording_allowed) {
+                                eprintln!("capture error: {e} (no Screen Recording permission)");
+                            } else {
+                                eprintln!("capture error: {e} (retrying in {} s)", backoff.as_secs());
+                                retry_at = Some(Instant::now() + backoff);
+                                backoff = (backoff * 2).min(MAX_CAPTURE_BACKOFF);
+                            }
                         }
                     }
                 }
@@ -889,6 +1206,7 @@ fn capture_thread(rx: mpsc::Receiver<CaptureCmd>, shared: Arc<Shared>, fixed_dis
         } else {
             stop(&mut active, &shared);
             retry_at = None;
+            backoff = Duration::from_secs(1);
             let gone = no_viewer_since.elapsed();
             if vd.is_some() {
                 let keep = if !sharing {
@@ -936,6 +1254,8 @@ fn capture_thread(rx: mpsc::Receiver<CaptureCmd>, shared: Arc<Shared>, fixed_dis
             AppState::Stopped
         } else if shared.port_busy.load(Ordering::SeqCst) {
             AppState::PortBusy
+        } else if waiting_for_permission || perm.missing {
+            AppState::NeedsPermission
         } else if want {
             AppState::Live
         } else if sleeping {
@@ -955,7 +1275,7 @@ fn capture_thread(rx: mpsc::Receiver<CaptureCmd>, shared: Arc<Shared>, fixed_dis
                     // instead of waiting for something to move (at most once per gap).
                     let still = a.enc.last_frame_age().is_some_and(|t| t >= STILL_SCREEN_AFTER);
                     if still && last_repeat.is_none_or(|t: Instant| t.elapsed() >= KEYFRAME_REQUEST_GAP) {
-                        match a.enc.repeat_as_keyframe() {
+                        match a.enc.repeat(true) {
                             Ok(true) => {
                                 last_repeat = Some(Instant::now());
                                 eprintln!("capture: still screen: sent the last frame again as a keyframe");
@@ -968,6 +1288,15 @@ fn capture_thread(rx: mpsc::Receiver<CaptureCmd>, shared: Arc<Shared>, fixed_dis
                         }
                     } else {
                         a.enc.request_keyframe();
+                    }
+                }
+                // Still screen: send the last frame again (see STILL_SHARPEN_FOR). A keyframe
+                // that is still wanted goes out with the next repeat, so don't make it wait.
+                let sharpening = a.enc.keyframe_wanted() || a.enc.fresh_age().is_some_and(|t| t < STILL_SHARPEN_FOR);
+                let gap = if sharpening { STILL_SHARPEN_GAP } else { STILL_HEARTBEAT };
+                if a.enc.last_frame_age().is_some_and(|t| t >= gap) {
+                    if let Err(e) = a.enc.repeat(false) {
+                        eprintln!("capture: {e}");
                     }
                 }
                 if let Ok(f) = a.erx.recv_timeout(Duration::from_millis(50)) {
@@ -1039,6 +1368,8 @@ async fn read_input(dc: Arc<dyn DataChannel>, shared: Arc<Shared>, live: Arc<Ato
     // The page turns the picture a quarter only when Orientation is forced (not when
     // following the iPad, and not in mirror mode): "t 1" / "t 0".
     let mut turn = shared.turn.subscribe();
+    // "p 1" while the Mac waits for Screen Recording permission (the page says what to do), "p 0" after.
+    let mut perm = shared.needs_permission.subscribe();
     let mut first_touch = true;
     let mut first_ignored = true;
     // While the button is held for the iPad, the page repeats the finger's position every
@@ -1057,6 +1388,9 @@ async fn read_input(dc: Arc<dyn DataChannel>, shared: Arc<Shared>, live: Arc<Ato
                         if shared.settings.tap_click.load(Ordering::SeqCst) { "on" } else { "off" });
                     let t = *turn.borrow_and_update();
                     let _ = dc.send_text(if t { "t 1" } else { "t 0" }).await;
+                    if *perm.borrow_and_update() {
+                        let _ = dc.send_text("p 1").await;
+                    }
                 }
                 Some(DataChannelEvent::OnMessage(msg)) => {
                     let did = shared.shown_display.load(Ordering::SeqCst);
@@ -1086,6 +1420,11 @@ async fn read_input(dc: Arc<dyn DataChannel>, shared: Arc<Shared>, live: Arc<Ato
                 if r.is_err() { break; }
                 let t = *turn.borrow_and_update();
                 let _ = dc.send_text(if t { "t 1" } else { "t 0" }).await;
+            }
+            r = perm.changed() => {
+                if r.is_err() { break; }
+                let p = *perm.borrow_and_update();
+                let _ = dc.send_text(if p { "p 1" } else { "p 0" }).await;
             }
             // Ends with the connection: replaced (tell the page), or the viewer task is gone.
             r = bye.changed() => {
@@ -1126,7 +1465,7 @@ impl PeerConnectionEventHandler for Handler {
 /// `generation` is the kick count read before the key was checked: if a key reset or
 /// Stop Sharing happened since, this offer was authorized under the old state and is refused.
 /// Returns the answer and this connection's /stats token.
-async fn answer_offer(shared: Arc<Shared>, offer: RTCSessionDescription, generation: u64, page: Option<String>) -> Result<(RTCSessionDescription, String), Box<dyn std::error::Error + Send + Sync>> {
+async fn answer_offer(shared: Arc<Shared>, offer: RTCSessionDescription, generation: u64, page: Option<String>, local: Option<std::net::IpAddr>) -> Result<(RTCSessionDescription, String), Box<dyn std::error::Error + Send + Sync>> {
     // Held for an iPad that just dropped off: everyone else waits, before touching anything.
     if reserved_for_other(&shared.screen_reserved, page.as_deref(), Instant::now()) {
         return Err(Busy.into());
@@ -1188,7 +1527,7 @@ async fn answer_offer(shared: Arc<Shared>, offer: RTCSessionDescription, generat
         .with_interceptor_registry(registry)
         .with_handler(handler)
         .with_runtime(runtime)
-        .with_udp_addrs(vec![format!("{}:0", lan_ip()?)])
+        .with_udp_addrs(vec![format!("{}:0", ice_ip(local)?)])
         .build()
         .await?;
 
@@ -1290,10 +1629,13 @@ async fn answer_offer(shared: Arc<Shared>, offer: RTCSessionDescription, generat
         // Undoes the two lines above when this task ends, even by a panic in the send loop,
         // so capture and the screen never stay on for a viewer that is gone.
         let _viewer = ViewerGuard { shared: Arc::clone(&shared), live: Arc::clone(&live) };
+        shared.joins.fetch_add(1, Ordering::SeqCst);
         unsafe { rp_app_viewer_joined() }; // closes the pairing window
         shared.send(CaptureCmd::Wake);
         shared.send(CaptureCmd::Keyframe);
         let mut waiting_for_key = true;
+        // When this wait last asked for a keyframe, and whether asking again was logged.
+        let (mut key_asked_at, mut key_asked_again) = (Instant::now(), false);
         // RTP timestamps come from each frame's real capture time, so the iPad's
         // jitter buffer sees frames arriving exactly on schedule and stays near zero.
         let mut payloader = H264Payloader::default();
@@ -1325,6 +1667,15 @@ async fn answer_offer(shared: Arc<Shared>, offer: RTCSessionDescription, generat
                     Ok(item) => {
                         let (at, frame) = (&item.0, &item.1);
                         if waiting_for_key && !frame.keyframe {
+                            // The keyframe asked for may have been lost in the encoder: ask again.
+                            if key_asked_at.elapsed() >= KEYFRAME_RETRY {
+                                key_asked_at = Instant::now();
+                                shared.send(CaptureCmd::Keyframe);
+                                if !key_asked_again {
+                                    key_asked_again = true;
+                                    eprintln!("viewer: no keyframe yet, asking again every {} s", KEYFRAME_RETRY.as_secs());
+                                }
+                            }
                             continue;
                         }
                         waiting_for_key = false;
@@ -1369,6 +1720,7 @@ async fn answer_offer(shared: Arc<Shared>, offer: RTCSessionDescription, generat
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         waiting_for_key = true;
                         shared.send(CaptureCmd::Keyframe);
+                        (key_asked_at, key_asked_again) = (Instant::now(), false);
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 },
@@ -1575,7 +1927,10 @@ async fn handle_http(mut stream: TcpStream, shared: Arc<Shared>) {
             };
             // Its own task: the request deadline must not cancel it halfway (it closes its
             // connection on every failure only if it runs to the end).
-            let negotiated = tokio::spawn(answer_offer(Arc::clone(&shared), offer, generation, page)).await;
+            // The address the iPad reached this Mac on: its Bonjour name may have resolved to any
+            // of the Mac's interfaces, and the video must go over the same one.
+            let local = stream.local_addr().ok().map(|a| a.ip().to_canonical());
+            let negotiated = tokio::spawn(answer_offer(Arc::clone(&shared), offer, generation, page, local)).await;
             match negotiated.unwrap_or_else(|e| Err(e.to_string().into())) {
                 Ok((answer, token)) => {
                     // Only a viewer that negotiated successfully may resize the screen.
@@ -1634,9 +1989,12 @@ unsafe extern "C" {
     fn rp_app_run();
     fn rp_app_set_state(state: i32);
     fn rp_app_viewer_joined();
+    fn rp_app_network_hint(on: i32);
     fn rp_display_mode(did: u32, w_pt: *mut u32, h_pt: *mut u32, w_px: *mut u32, h_px: *mut u32) -> i32;
     fn rp_input_pointer(did: u32, phase: i32, x: f64, y: f64);
     fn CGMainDisplayID() -> u32;
+    /// True if this app may record the screen. Never shows a prompt.
+    fn CGPreflightScreenCaptureAccess() -> bool;
 }
 
 pub struct Options {
@@ -1680,11 +2038,14 @@ async fn listen(shared: Arc<Shared>) {
         };
         match lan_ip() {
             // The key is never logged: pair from the menu's QR code.
-            Ok(ip) => eprintln!(
-                "sharing on: listening on http://{ip}:{}/ — pair with the menu's QR code, or open http://{ip}:{}/#k=<key> \
-                 with the key from ~/Library/Application Support/RustyPad/viewer-key",
-                shared.port, shared.port
-            ),
+            Ok(ip) => {
+                let host = bonjour_host().unwrap_or_else(|| ip.to_string());
+                eprintln!(
+                    "sharing on: listening on http://{ip}:{}/ — pair with the menu's QR code, or open http://{host}:{}/#k=<key> \
+                     with the key from ~/Library/Application Support/RustyPad/viewer-key",
+                    shared.port, shared.port
+                )
+            }
             Err(e) => eprintln!("sharing on: port {} (no LAN address yet: {e})", shared.port),
         }
         // Anyone on the LAN can connect before a key is checked: cap how many requests run at
@@ -1746,6 +2107,7 @@ pub fn run(opts: Options) -> Result<(), Box<dyn std::error::Error>> {
         // The menu-bar app starts sharing once it has pushed the saved settings.
         sharing: tokio::sync::watch::Sender::new(!opts.app),
         turn: tokio::sync::watch::Sender::new(false),
+        needs_permission: tokio::sync::watch::Sender::new(false),
         kick: tokio::sync::watch::Sender::new(0),
         peers: Arc::new(tokio::sync::Semaphore::new(MAX_PEERS)),
         frames,
@@ -1759,6 +2121,7 @@ pub fn run(opts: Options) -> Result<(), Box<dyn std::error::Error>> {
         stats_tokens: std::sync::Mutex::new(Vec::new()),
         page_sessions: Default::default(),
         screen_reserved: Default::default(),
+        joins: AtomicU64::new(0),
     });
     let _ = CTL.set(Arc::clone(&shared));
     eprintln!("dock stays on Mac screen: {}", opts.keep_dock);
@@ -1772,7 +2135,10 @@ pub fn run(opts: Options) -> Result<(), Box<dyn std::error::Error>> {
     // delivers display changes, and in app mode the menu-bar UI.
     std::thread::spawn(move || {
         match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
-            Ok(rt) => rt.block_on(listen(shared)),
+            Ok(rt) => rt.block_on(async {
+                tokio::spawn(watch_network(Arc::clone(&shared)));
+                listen(shared).await
+            }),
             Err(e) => eprintln!("error: {e}"),
         }
         std::process::exit(1);
@@ -1868,9 +2234,140 @@ mod one_screen_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_NONCES, MAX_NONCES_PER_IP, Nonces, OfferAuth, OFFER_LABEL, hmac_hex, hmac_ok, offer_authorized, parse_touch};
+    use super::{MAX_NONCES, MAX_NONCES_PER_IP, Nonces, OfferAuth, OFFER_LABEL, PermGate, hmac_hex, hmac_ok, offer_authorized, parse_touch};
+    use std::cell::Cell;
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn perm_gate_asks_screencapturekit_once_then_waits_silently() {
+        let probes = Cell::new(0);
+        let probe = || {
+            probes.set(probes.get() + 1);
+            false
+        };
+        let mut g = PermGate::default();
+        let t0 = Instant::now();
+        assert!(!g.allowed(t0, || false, probe));
+        // Within the poll gap: no check at all.
+        assert!(!g.allowed(t0 + Duration::from_millis(500), || false, probe));
+        // Later checks only use the silent preflight; ScreenCaptureKit is never asked again.
+        for s in 1..30 {
+            assert!(!g.allowed(t0 + Duration::from_secs(2 * s), || false, probe));
+        }
+        assert_eq!(probes.get(), 1);
+        assert!(g.missing);
+        // Permission arrives: allowed at the next poll, and no longer shown as missing.
+        assert!(g.allowed(t0 + Duration::from_secs(62), || true, probe));
+        assert!(!g.missing);
+        assert_eq!(probes.get(), 1);
+    }
+
+    #[test]
+    fn perm_gate_allowed_when_preflight_says_yes() {
+        let mut g = PermGate::default();
+        assert!(g.allowed(Instant::now(), || true, || panic!("must not ask ScreenCaptureKit")));
+    }
+
+    #[test]
+    fn perm_gate_trusts_screencapturekit_over_a_wrong_preflight() {
+        let mut g = PermGate::default();
+        let t0 = Instant::now();
+        // Preflight says no but ScreenCaptureKit works: go ahead, and don't trust preflight again.
+        assert!(g.allowed(t0, || false, || true));
+        assert!(!g.failed(t0, false, || false), "an ordinary failure is then retried, not taken for missing permission");
+        assert!(g.allowed(t0, || false, || panic!("not asked again")));
+        // But a refusal from macOS is believed, whatever preflight said before.
+        assert!(g.failed(t0, true, || false));
+        assert!(g.missing);
+    }
+
+    #[test]
+    fn perm_gate_failure_without_permission_waits_and_with_permission_retries() {
+        let t0 = Instant::now();
+        let mut g = PermGate::default();
+        assert!(g.allowed(t0, || true, || false));
+        g.worked(|| true);
+        // Permission taken away: wait (no retries) until preflight says yes again.
+        assert!(g.failed(t0, false, || false));
+        assert!(!g.allowed(t0 + Duration::from_secs(1), || true, || false));
+        assert!(g.allowed(t0 + Duration::from_secs(2), || true, || false));
+        // A failure with permission in place is an ordinary error: retry.
+        assert!(!g.failed(t0, false, || true));
+    }
+
+    #[test]
+    fn perm_gate_capture_working_with_preflight_no_stops_trusting_preflight() {
+        let t0 = Instant::now();
+        let mut g2 = PermGate { ok: true, ..PermGate::default() };
+        g2.worked(|| false);
+        assert!(!g2.failed(t0, false, || false));
+        assert!(g2.allowed(t0, || false, || panic!("not asked")));
+    }
+
+    #[test]
+    fn perm_gate_failed_start_counts_as_the_one_ask() {
+        let t0 = Instant::now();
+        let mut g = PermGate::default();
+        assert!(g.allowed(t0, || true, || panic!("preflight said yes")));
+        g.worked(|| true);
+        // Permission lost: the failed start was the ask; polling never asks ScreenCaptureKit again.
+        assert!(g.failed(t0, true, || false));
+        for s in 1..20 {
+            assert!(!g.allowed(t0 + Duration::from_secs(2 * s), || false, || panic!("asked ScreenCaptureKit again")));
+        }
+        assert!(g.missing);
+    }
+
+    #[test]
+    fn perm_gate_refused_while_preflight_says_yes_waits_for_the_user() {
+        let t0 = Instant::now();
+        let mut g = PermGate::default();
+        assert!(g.allowed(t0, || true, || panic!("preflight said yes")));
+        // macOS refuses although preflight says yes (e.g. permission given to an older copy):
+        // polling preflight can't tell when that changes, so nothing is tried until the user acts.
+        assert!(g.failed(t0, true, || true));
+        for s in 1..20 {
+            assert!(!g.allowed(t0 + Duration::from_secs(2 * s), || true, || panic!("asked again")));
+        }
+        // The user turns sharing on again (or changes quality): one more try.
+        g.rearm();
+        assert!(g.allowed(t0 + Duration::from_secs(60), || true, || panic!("preflight says yes")));
+    }
+
+    #[test]
+    fn perm_gate_rearm_allows_exactly_one_more_ask() {
+        let probes = Cell::new(0);
+        let probe = || {
+            probes.set(probes.get() + 1);
+            false
+        };
+        let t0 = Instant::now();
+        let mut g = PermGate::default();
+        assert!(!g.allowed(t0, || false, probe));
+        g.rearm();
+        assert!(!g.allowed(t0, || false, probe));
+        assert!(!g.allowed(t0 + Duration::from_secs(10), || false, probe));
+        assert_eq!(probes.get(), 2);
+    }
+
+    #[test]
+    fn perm_gate_idle_check_clears_missing_when_permission_arrives() {
+        let t0 = Instant::now();
+        let mut g = PermGate::default();
+        assert!(!g.allowed(t0, || false, || false));
+        assert!(g.missing);
+        g.idle_check(t0 + Duration::from_secs(1), || true); // within the poll gap: not checked
+        assert!(g.missing);
+        g.idle_check(t0 + Duration::from_secs(2), || true);
+        assert!(!g.missing);
+    }
+
+    #[test]
+    fn refusal_text_is_recognized() {
+        assert!(super::refused_by_macos(&"No shareable content available: Content unavailable: The user declined TCCs for application, window, display capture"));
+        assert!(!super::refused_by_macos(&"no matching display (pass --display <id>)"));
+    }
 
     const KEY: &str = "00112233445566778899aabbccddeeff";
     const NONCE: &str = "0123456789abcdef0123456789abcdef";
@@ -1995,6 +2492,52 @@ mod tests {
         }
         assert!(nonces.is_live(&"ipad".repeat(8), now));
         assert_eq!(nonces.live.len(), 1 + MAX_NONCES_PER_IP);
+    }
+}
+
+// Network changes: the pairing link names the Mac, not its address.
+#[cfg(test)]
+mod network_tests {
+    use super::*;
+
+    #[test]
+    fn the_pairing_link_uses_the_bonjour_name_and_keeps_the_key_in_the_fragment() {
+        assert_eq!(pair_link("Some-Mac.local", 8765, "abc123"), "http://Some-Mac.local:8765/#k=abc123");
+    }
+
+    #[test]
+    fn only_a_plain_dns_label_goes_into_a_link() {
+        assert_eq!(bonjour_label("Some-Mac-2"), Some("Some-Mac-2"));
+        for bad in ["", "-mac", "mac-", "my mac", "mac.local", "mac/x", "mac#k=1", "mäc", &"a".repeat(64)] {
+            assert_eq!(bonjour_label(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn this_mac_has_a_bonjour_name_that_is_a_link_host() {
+        // Every Mac has a local host name; the link must parse as http://<name>.local:port/.
+        let host = bonjour_host().expect("macOS local host name");
+        assert!(host.ends_with(".local"));
+        assert!(bonjour_label(host.trim_end_matches(".local")).is_some());
+    }
+
+    #[test]
+    fn the_video_goes_out_on_the_address_the_ipad_reached() {
+        let via: std::net::IpAddr = "10.9.8.7".parse().unwrap();
+        assert_eq!(ice_ip(Some(via)).unwrap(), via);
+        // Not a private LAN address (or none known): fall back to the routed LAN address.
+        for other in [None, Some("127.0.0.1".parse().unwrap()), Some("fe80::1".parse().unwrap())] {
+            assert_eq!(ice_ip(other).ok(), lan_ip().ok(), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn the_menu_waits_a_minute_for_the_ipad_to_come_back_by_itself() {
+        let t = Instant::now();
+        assert!(!network_hint_due(t, 4, 4, t + Duration::from_secs(59)));
+        assert!(network_hint_due(t, 4, 4, t + NETWORK_RETURN));
+        // An iPad that joined after the change means it found the Mac again: no hint.
+        assert!(!network_hint_due(t, 4, 5, t + Duration::from_secs(300)));
     }
 }
 
