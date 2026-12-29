@@ -27,10 +27,11 @@ account or subscription.
 RustyPad collects no data: no account, no tracking, no analytics, nothing leaves your network.
 
 > [!NOTE]
-> **Installing needs macOS Sequoia 15.6 or later, with Xcode 26 or its Command Line Tools.** There's no
-> ready-made download yet, so RustyPad is built on your Mac when you install it (Homebrew does this for you),
-> and one of the libraries it uses needs the macOS 26 SDK that comes with Xcode 26. Xcode 26 itself needs
-> macOS 15.6 or later, so older Macs can't build it for now.
+> **Download it, or build it.** The ready-made download is for Apple silicon Macs (M1 or newer). It's built for
+> macOS Sonoma 14 or later, but the download itself has had less testing than a copy built on the Mac (see
+> [Tested on](#tested-on)). It isn't
+> notarized by Apple yet, so macOS asks you to confirm it once (see [Install](#install)). Building it yourself, Homebrew included, needs macOS Sequoia 15.6 or later and Xcode 26
+> or its Command Line Tools, because one of the libraries it uses needs the macOS 26 SDK.
 
 Deskreen CE is 43 times bigger (386 MB vs 9 MB) and uses 5–8 times more memory sitting idle (182–325 MB) than
 RustyPad uses while streaming (39–40 MB). Measured with Deskreen CE 3.2.16 (installed with Homebrew) on a
@@ -38,10 +39,14 @@ MacBook on 2026-12-12; Deskreen's CPU use while streaming wasn't measured.
 
 ## Requirements
 
-- **Mac:** macOS Sequoia 15.6 or later to install (see the note at the top). Best on an Apple silicon Mac (M1, 2020, or newer): the video is encoded by the
-  Mac's built-in hardware encoder. Tested running on a MacBook Neo (A18 Pro) with macOS 26.4, and built and
-  tested on macOS 27. Building it (Homebrew does this for you) needs Xcode 26 or its Command Line Tools. Intel
-  Macs haven't been tried, and macOS 26 is the last macOS for Intel.
+- **Mac:** an Apple silicon Mac (M1, 2020, or newer): the video is encoded by the Mac's built-in hardware
+  encoder. The download is built for macOS Sonoma 14 or later; building it yourself (Homebrew does this for
+  you) needs macOS Sequoia 15.6 or later and Xcode 26 or its Command Line Tools. Tested running on a MacBook
+  Neo (A18 Pro) with macOS 26.4, and built and tested on macOS 27. The download starts and serves the iPad
+  page on macOS 27, and an earlier build of it captured and encoded the screen on macOS 15.7, but no iPad has
+  connected to the download yet; macOS 14 hasn't been
+  tried. The download is for Apple silicon only; Intel Macs haven't been
+  tried from source, and macOS 26 is the last macOS for Intel.
 - **iPad:** works best with an iPad mini 6 (2021) or newer, the oldest mini still getting iPadOS updates
   (iPadOS 27 dropped the mini 5). Other iPads with Safari should work; please send a device report. It needs
   to be on the same Wi-Fi network as the Mac. Tested with an iPad mini.
@@ -53,7 +58,10 @@ break it until RustyPad is updated.
 ## Tested on
 
 So far RustyPad has been tested on one setup: a MacBook (screen 1408 x 881 points) running macOS 26.4,
-with an iPad mini in portrait beside it, both on the same home Wi-Fi.
+with an iPad mini in portrait beside it, both on the same home Wi-Fi. That MacBook runs a copy built on the Mac.
+The download's first launch (the "Not Opened" warning, Open Anyway, the Screen Recording prompt) hasn't been
+walked through end to end yet: the steps under [Install](#install) follow how macOS handles an app that isn't
+notarized. Please report it if a step differs.
 
 **Help test other devices.** If you try it on another Mac or iPad, please
 [open an issue](../../issues/new?template=device-report.md) and say which Mac, which iPad, the macOS and
@@ -62,7 +70,26 @@ Reports that it worked fine are useful too.
 
 ## Install
 
-**Homebrew** (recommended):
+**Download** (easiest, no Xcode needed):
+
+1. Download `RustyPad-<version>-macos-arm64.zip` from the [latest release](../../releases/latest) and
+   double-click it to unzip.
+2. In Finder, drag `RustyPad.app` into your Applications folder, then open it from there. (Opened straight
+   from Downloads, macOS runs a temporary copy that can't start at login, and RustyPad asks you to move it.)
+3. RustyPad isn't notarized by Apple yet, so the first time macOS shows **"RustyPad" Not Opened**: *Apple
+   could not verify "RustyPad" is free of malware that may harm your Mac or compromise your privacy.* Click
+   **Done** (not Move to Trash).
+4. Open **System Settings > Privacy & Security**, scroll down to the message about RustyPad being blocked,
+   click **Open Anyway**, and confirm with your password or Touch ID. From then on it opens normally.
+
+If you'd rather use Terminal for steps 3 and 4: `xattr -dr com.apple.quarantine /Applications/RustyPad.app`.
+To check the download, compare `shasum -a 256` of the zip with the `.sha256` file on the release page.
+
+The download is signed ad hoc (no paid Apple developer signature yet), so macOS treats each new version as a
+new app: allow Screen Recording (and Accessibility) again after every update. Keep only one copy of
+RustyPad on your Mac: with two copies, macOS can open the other one.
+
+**Homebrew** (builds it on your Mac):
 
 ```
 brew install noxforged/tap/rustypad
@@ -80,16 +107,14 @@ mkdir -p ~/Applications && cp -R target/RustyPad.app ~/Applications/
 ```
 
 A source build is signed ad hoc, so macOS asks for Screen Recording (and Accessibility) again after every
-rebuild.
-
-**No downloadable app yet.** RustyPad is not signed with an Apple Developer ID or notarized, so macOS would
-block a downloaded copy. Homebrew and source builds avoid that.
+rebuild. To build the downloadable zip yourself, run `bash packaging/make-release.sh`.
 
 ## First run
 
 1. Open RustyPad. It lives in the menu bar and has no Dock icon.
-2. **Screen Recording:** macOS asks the first time an iPad connects. Allow it in System Settings → Privacy &
-   Security → Screen & System Audio Recording, then quit and reopen RustyPad.
+2. **Screen Recording:** macOS asks once, the first time an iPad connects. Click **Open System Settings**,
+   turn RustyPad on under Screen & System Audio Recording, and choose **Quit & Reopen**. Until then the iPad
+   says what's missing, and RustyPad's menu has **Allow Screen Recording…**, which opens that page.
 3. **Accessibility** (optional): this is only needed for Keep Dock on Mac Screen and Mac-only
    screenshots. Allow it in System Settings → Privacy & Security → Accessibility.
 4. Click the RustyPad menu-bar icon, then **Pair a New iPad…**. Point the iPad's **Camera** at the QR code
@@ -97,6 +122,14 @@ block a downloaded copy. Homebrew and source builds avoid that.
 5. **For real full screen:** on that Safari page, tap **Share → Add to Home Screen**, keep **Open as Web App**
    on, and tap **Add**. From now on, open RustyPad from the new icon. It fills the whole iPad screen, edge to
    edge, with no Safari bar, and it stays paired. Save the icon from a page that shows your Mac (its address ends in `#k=…`).
+
+The link names your Mac by its Bonjour name (for example `Your-Mac.local`, set in System Settings → General →
+Sharing → Local hostname), not by its address. So the icon keeps working when the Mac and iPad move together
+to another Wi-Fi network or a phone hotspot. Some networks block Bonjour names: if the iPad can't open the
+link, click **iPad Can't Open It? Use the Address** in the pairing window. That link stops working after the
+Mac changes networks. If an iPad that was watching hasn't come back a minute after the Mac changes networks,
+the menu offers a new pairing code, and macOS shows a notification if you allow RustyPad's notifications.
+Icons saved by RustyPad 0.1.0 or earlier hold the Mac's address: pair again once to get one that keeps working.
 
 RustyPad shows one iPad at a time. If a second iPad opens it, that iPad waits and says so. It takes over
 by itself within about half a minute after the first iPad closes RustyPad or goes to sleep (the first iPad
@@ -127,6 +160,10 @@ Everything is in the menu-bar menu:
 - **Start at Login** (on by default).
 - **After 10 Minutes with No iPad:** sleep, quit or never stop.
 - **When the iPad Disconnects:** remove the screen right away or keep it for 2 minutes.
+- **Icon When Connected:** Color (the default) or Gray, to match the other menu-bar icons.
+- **Icon When Not Connected:** Grayed Out (the default) or Hidden. Hidden shows the icon only while the
+  iPad is connected (or while sharing is off or something needs your attention); open RustyPad again from
+  Spotlight or Finder to get the menu without the iPad.
 - **Hide Menu-Bar Icon…**: to bring the icon back, open RustyPad again from Spotlight or Finder.
 
 ## Privacy
@@ -146,6 +183,9 @@ What the pairing protects, and what it doesn't:
 - But the page itself comes over plain HTTP. Someone who can take over your Mac's network address on the same
   Wi-Fi can serve the iPad a fake page that reads the saved key. That could be a hostile device on the
   network, a fake access point, or another device that gets the Mac's address while the Mac is away.
+  The same goes for the Mac's Bonjour name: on a network where the Mac isn't, any device can answer to that
+  name when the iPad looks for it, and the iPad's lookup tells everyone nearby which name to answer to. So
+  open RustyPad on the iPad only on a network where your Mac is.
 
 So:
 
@@ -165,12 +205,16 @@ Encrypting the page itself (HTTPS with a certificate the iPad trusts) is planned
   - The menu shows sharing on. If it says the port is used by another app, quit that app.
 - **"Pairing key rejected":** scan the QR code again (menu → Pair a New iPad…), then save a new home-screen
   icon.
-- **Black screen on the iPad:** RustyPad probably doesn't have Screen Recording permission. Allow it (see
-  First run), then quit and reopen RustyPad. If the picture is still dark, tap the screen once, because Safari
+- **The iPad says the Mac needs to let RustyPad record the screen:** allow Screen Recording (see First run),
+  then quit and reopen RustyPad. If the picture is dark with no message, tap the screen once, because Safari
   may wait for a tap before it plays.
-- **It stopped working after an update or rebuild:** go to System Settings → Privacy & Security and turn
-  RustyPad off and on again under Screen & System Audio Recording and under Accessibility. Or remove it there
-  and allow it again when macOS asks.
+- **It stopped working after an update or rebuild, or RustyPad still asks for Screen Recording although it's
+  turned on:** the permission belongs to the older copy. Go to System Settings → Privacy & Security and turn
+  RustyPad off and on again under Screen & System Audio Recording (and under Accessibility), then quit and
+  reopen RustyPad. If it still asks,
+  choose **Reset Screen Recording Permission…** in RustyPad's menu: it clears only RustyPad's own entry and
+  reopens, then allow it once when macOS asks. (The same in Terminal:
+  `tccutil reset ScreenCapture dev.rustypad.app`, then open RustyPad again.)
 
 ## Uninstall
 

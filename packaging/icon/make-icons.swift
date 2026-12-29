@@ -11,18 +11,20 @@ let orange = NSColor(srgbRed: 0xC9 / 255.0, green: 0x66 / 255.0, blue: 0x2B / 25
 // Real screen sizes in mm: MacBook Neo 279.4 x 174.8 (measured on Neo), iPad mini 6 in portrait
 // 115.9 x 176.6 (8.3", 1488 x 2266 px at 326 ppi). Both are drawn to scale, side by side, centered.
 let macW: CGFloat = 279.4, macH: CGFloat = 174.8, ipadW: CGFloat = 115.9, ipadH: CGFloat = 176.6, gapMM: CGFloat = 12
-func markRects(fitting r: CGRect) -> (CGRect, CGRect) {
-    let totalW = macW + gapMM + ipadW, totalH = max(macH, ipadH)
+// `squeeze` below 1 narrows the whole mark sideways (heights stay true); only the menu bar uses it.
+func markRects(fitting r: CGRect, squeeze: CGFloat = 1) -> (CGRect, CGRect) {
+    let totalW = (macW + gapMM + ipadW) * squeeze, totalH = max(macH, ipadH)
     let k = min(r.width / totalW, r.height / totalH)
     let x0 = r.midX - totalW * k / 2
-    let mac = CGRect(x: x0, y: r.midY - macH * k / 2, width: macW * k, height: macH * k)
-    let pad = CGRect(x: x0 + (macW + gapMM) * k, y: r.midY - ipadH * k / 2, width: ipadW * k, height: ipadH * k)
+    let mac = CGRect(x: x0, y: r.midY - macH * k / 2, width: macW * squeeze * k, height: macH * k)
+    let pad = CGRect(x: x0 + (macW + gapMM) * squeeze * k, y: r.midY - ipadH * k / 2,
+                     width: ipadW * squeeze * k, height: ipadH * k)
     return (mac, pad)
 }
 
 /// Draws the mark centered in `rect`: the Mac's screen and the iPad in portrait beside it, to scale.
-func drawMark(in rect: CGRect) {
-    let (bigRect, padRect) = markRects(fitting: rect)
+func drawMark(in rect: CGRect, squeeze: CGFloat = 1) {
+    let (bigRect, padRect) = markRects(fitting: rect, squeeze: squeeze)
     let stroke = max(1, bigRect.height * 0.045) // outline width, drawn inside each shape
     drawSquare(bigRect, fill: bloodOrange, stroke: stroke)
     drawSquare(padRect, fill: red, stroke: stroke)
@@ -66,11 +68,12 @@ func png(width: Int, height: Int, _ draw: (CGRect) -> Void) -> Data {
 let out = URL(fileURLWithPath: CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : ".")
 try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
 
-// Menu bar: 13pt tall, 26pt wide (the mark is about 25 x 11 pt, both screens to scale, 1pt air
-// above and below), so it sits level with the other menu-bar icons. @1x and @2x.
+// Menu bar: 13pt tall, 22pt wide. The mark is about 21 x 11 pt: true heights, squeezed to 83% of
+// its true width so it takes less room (option E), 1pt air above and below,
+// so it sits level with the other menu-bar icons. @1x and @2x.
 for scale in [1, 2] {
-    let h = 13 * scale, w = 26 * scale
-    let data = png(width: w, height: h) { r in drawMark(in: r.insetBy(dx: 0, dy: CGFloat(scale))) }
+    let h = 13 * scale, w = 22 * scale
+    let data = png(width: w, height: h) { r in drawMark(in: r.insetBy(dx: 0, dy: CGFloat(scale)), squeeze: 0.83) }
     try data.write(to: out.appendingPathComponent(scale == 1 ? "menubar.png" : "menubar@2x.png"))
 }
 

@@ -55,9 +55,22 @@ installed on the iPad.
 | Live | open | yes | on | At least one viewer connected |
 | (grace) | open | kept | off | iPad left; screen stays 5 s ("remove right away", debounced because the page reconnects on every rotation) or 2 min ("keep") |
 | Sleeping | open | none | off | 10 min with no iPad and idle action = Sleep. Quit exits the process; Never stop stays Waiting. |
+| NeedsPermission | open | none | off | A viewer connected but macOS doesn't allow Screen Recording; stays until it does, even with no iPad |
 
 The state is published to the menu (`rp_app_set_state`) only when it changes. In mirror mode no virtual
 display is made; the Mac's main display is captured instead.
+
+Screen Recording permission (`PermGate`): macOS shows its permission prompt every time ScreenCaptureKit is
+asked while permission is missing, including when the permission was given to a differently signed copy of
+RustyPad. So while permission is missing ScreenCaptureKit is asked at most once, plus once per user action
+(sharing turned on, a quality or mirror change); a failed capture start counts as that ask. Otherwise the
+capture thread polls the silent `CGPreflightScreenCaptureAccess` every 2 s and makes no screen until it says
+yes. A capture error that says macOS declined it (TCC) means missing permission whatever preflight says; if
+preflight says yes anyway, polling can't tell when that changes, so only a user action or reopening tries
+again. If ScreenCaptureKit works while preflight says no, preflight isn't trusted again that run. Other
+capture failures are retried after 1, 2, 4 … up to 30 s. Once missing permission is seen, the menu shows
+it (with **Allow Screen Recording…** and **Reset Screen Recording Permission…**, which runs
+`tccutil reset ScreenCapture <bundle id>` and reopens) until permission arrives, even with no iPad.
 
 ## Protocol
 
@@ -79,13 +92,17 @@ display is made; the Mac's main display is captured instead.
   `page=` (build stamp), `app=` (1 = home-screen app), `dc=` (data channel state) and touch counters.
 - Keyframe requests: a last-in-chain interceptor (`KeyframeRequests`) passes the iPad's PLI/FIR to the app,
   which asks the encoder for a keyframe, at most one per 500 ms (`viewer: keyframe on PLI`). NACKs are
-  answered by the default NACK responder.
+  answered by the default NACK responder. Keyframes are sent only on request, never on a timer: when the
+  iPad asks, or when a viewer joins or falls behind (asked again every second until one arrives). A still
+  screen re-sends the last frame as an ordinary frame, every 100 ms for 5 s after the picture last changed,
+  then once a second.
 - RTP: own packetizing (`H264Payloader` + `TrackLocalStaticRTP`); the RTP timestamp comes from each frame's
   capture time. This is the fix that took the iPad's jitter buffer from 0.5–1.1 s to 10–30 ms.
 - Data channel `input`: page → Mac `d|m|u|c <x> <y>` (`c` = the page lost the touch; while a finger rests the
   page repeats its position every 500 ms) (x and y normalized 0..1 over the shown screen). Tap to Click was
   removed, so the Mac reads these and ignores them; Mac → page `t 1|0`, whether to turn the picture a quarter
-  (Orientation forced, not mirroring), and `r` when another iPad has taken over.
+  (Orientation forced, not mirroring), `p 1|0` while the Mac waits for Screen Recording permission (the
+  page shows what to do) and after, and `r` when another iPad has taken over.
 
 ## Security model (review before any public release)
 
@@ -127,8 +144,10 @@ open target/RustyPad.app             # menu-bar app; or: target/release/rustypad
 ```
 
 `make-app.sh` signs with a self-signed "RustyPad Local Signing" identity so macOS keeps the Screen Recording
-grant across rebuilds (the designated requirement is bundle id + certificate, not a per-build hash). A public
-release needs a Developer ID certificate and notarization instead.
+grant across rebuilds (the designated requirement is bundle id + certificate, not a per-build hash).
+`make-release.sh` builds the public download instead: signed ad hoc (`RUSTYPAD_SIGN=adhoc`), with build paths
+rewritten so no local folder names end up in the binary, then zipped with a SHA-256 file. A double-click
+install without the Open Anyway step needs a Developer ID certificate and notarization.
 
 Settings live in `NSUserDefaults` domain `dev.rustypad.app` (`defaults read dev.rustypad.app`).
 

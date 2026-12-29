@@ -4,6 +4,7 @@
 # Screen Recording and Accessibility grants across rebuilds (designated requirement =
 # bundle id + certificate). Anywhere else the app is signed ad hoc, which works the same
 # but macOS asks for those permissions again after each rebuild.
+# RUSTYPAD_SIGN=adhoc forces the ad hoc signature (used for the public download).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 APP=target/RustyPad.app
@@ -21,7 +22,7 @@ mkdir -p "$APP/Contents/Resources"
 cp packaging/icon/out/RustyPad.icns "$APP/Contents/Resources/RustyPad.icns"
 cp packaging/icon/out/menubar.png packaging/icon/out/menubar@2x.png "$APP/Contents/Resources/"
 PASS="$HOME/.config/rustypad/signing-keychain.pass"
-if [ -f "$KC" ] && [ -f "$PASS" ] && security unlock-keychain -p "$(cat "$PASS")" "$KC" 2>/dev/null \
+if [ "${RUSTYPAD_SIGN:-}" != adhoc ] && [ -f "$KC" ] && [ -f "$PASS" ] && security unlock-keychain -p "$(cat "$PASS")" "$KC" 2>/dev/null \
     && security find-identity -p codesigning "$KC" | grep -q "RustyPad Local Signing"; then
     codesign --force --keychain "$KC" --sign "RustyPad Local Signing" --identifier dev.rustypad.app "$APP"
 else
