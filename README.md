@@ -92,8 +92,14 @@ RustyPad on your Mac: with two copies, macOS can open the other one.
 **Homebrew** (builds it on your Mac):
 
 ```
+brew tap noxforged/tap
+brew trust noxforged/tap
 brew install noxforged/tap/rustypad
 ```
+
+Newer versions of Homebrew (checked with 7.0) load a tap that isn't Homebrew's own only after you add it and
+say you trust it, which is what the first two lines do. If your Homebrew says `brew trust` is an unknown
+command, leave that line out.
 
 **From source.** You need Rust 1.89 or later, plus Xcode 26 or its Command Line Tools (the build needs the
 macOS 26 SDK). Homebrew builds from source too, so it needs the same:
